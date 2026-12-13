@@ -1,6 +1,12 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.1.3"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.2.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.2.0 — Help rewritten for readability: a one-screen topic picker
+#   (same shortcut letters as the menu) instead of a 62-line wall of text;
+#   one short page per feature with the same layout every time (What it
+#   does / When to use it / You need / Steps / Result & files / Tips) in
+#   plain words; new pages "Which feature should I use?" (situation ->
+#   feature), "Keys & settings" and "Files & contact"; lines fit 80 columns.
 # 3.1.3 — FIX Backup traffic debug always said "NO agent-to-cloud
 #   connection found" even while a backup was uploading: `ss` ran without
 #   -n, so ports showed as names (":https") and the ":443" grep never
@@ -693,7 +699,7 @@ MENU_ITEMS=(
   "d|Backup traffic debug|live RX/TX monitor for stuck backups"
   "t|Transfer outputs|send logs + reports via SCP"
   "k|Clean artifacts|remove leftover tool files"
-  "h|Help|usage guide + contacts"
+  "h|Help|guide per feature + contacts"
   "q|Exit|quit to the shell"
 )
 LAST_MENU=0
@@ -1898,53 +1904,250 @@ run_acropsh() {
 }
 
 ##############  HELP  #######################
-show_help() {
+# 3.2.0: Help rewritten for readability. The old page was one 62-line
+# scroll of dense paragraphs (top scrolled off-screen, jargon such as
+# "mode-600" / "--no-purge", lines over 80 columns). Now:
+#   - a topic picker that fits one screen (same shortcut letters as the menu)
+#   - one short page per feature, always the same layout:
+#       What it does / When to use it / You need / Steps / Result & files / Tips
+#   - "Which feature should I use?" — from a situation to the right feature
+#   - "Keys & settings" and "Files & contact"
+# Page helpers — lines are kept under ~72 columns.
+_h_page() {   # title shortcut
   clear
-  ui_intro "HELP" "Acronis Agent Tools v$VERSION"
-  ui_note "${YELLOW}i${RESET}${BOLD}  Install agent" \
-    "First: use an installer already on this machine (~/acronis-installer, the" \
-    "current folder or /tmp) or download one. Download = pick the portal (Datacomm" \
-    "preset or custom URL + optional -C server), the version, and the installer" \
-    "auto-matched to the CPU. Then the token (mode-600 options-file, never in ps)," \
-    "an optional component, and the install with live output. Modes via" \
-    "ACRONIS_MODE: gui (default), manual (Acronis' own wizard), cli (ACRONIS_* vars)."
-  ui_note "${YELLOW}u${RESET}${BOLD}  Uninstall agent" \
-    "Service summary, one Yes/No confirmation, then a FULL removal: agent, config," \
-    "logs and registration."
-  ui_note "${YELLOW}e${RESET}${BOLD}  Reinstall agent" \
-    "One Yes/No confirmation. Prepares the new installer first (local or download," \
-    "token optional), then removes the agent KEEPING config, logs & registration" \
-    "(--no-purge) and installs again. Cancel before removal = agent untouched."
-  ui_note "${YELLOW}s${RESET}${BOLD}  Check services" \
-    "aakore / acronis_mms / acronis_schedule / acronis_kmod_service + verdict."
-  ui_note "${YELLOW}v${RESET}${BOLD}  Check components" \
-    "Agent version, registered agents, feature dirs, snapapi kernel module."
-  ui_note "${YELLOW}a${RESET}${BOLD}  acropsh health check" \
-    "Official Acronis Linux health check. Report lands in ~/acronis-installer/." \
-    "If the SharePoint download fails, save acropsh.zip there manually."
-  ui_note "${YELLOW}c${RESET}${BOLD}  CVT port checker" \
-    "MSP port checker against $PORTAL_HOST. Password input is hidden; 2FA OTP" \
-    "prompts are relayed. Log: ~/acronis-installer/cvt_<host>_<date>.log"
-  ui_note "${YELLOW}r${RESET}${BOLD}  Collect sysinfo" \
-    "Official system report (systeminfo binary, acrocmd fallback) copied to" \
-    "~/acronis-installer/system_report_<timestamp>/"
-  ui_note "${YELLOW}d${RESET}${BOLD}  Backup traffic debug" \
-    "Agent-to-cloud connections + live RX/TX on the default NIC; press q for a" \
-    "verdict (no connection / stalled upload / network healthy)."
-  ui_note "${YELLOW}t${RESET}${BOLD}  Transfer outputs" \
-    "Bundles logs + reports into one tarball and sends it via SCP (password or" \
-    "SSH key). Installer .bin files are never included."
-  ui_note "${YELLOW}k${RESET}${BOLD}  Clean artifacts" \
-    "Removes leftover files of this tool (CVT/acropsh downloads, logs, kept .bin)" \
-    "from ~/acronis-installer/ and legacy /tmp. Nothing else is touched."
-  ui_note "Keys" \
-    "up/down or j/k move ${S_DOT} enter select ${S_DOT} letter = shortcut ${S_DOT} esc cancel" \
-    "ACRONIS_ASCII=1 for plain ASCII symbols ${S_DOT} NO_COLOR=1 for no colours"
-  ui_note "Audit trail" "~/acronis-installer/audit.log (+ $AUDIT_LOG)"
-  ui_note "Need help?" \
-    "${CYAN}ipunk.prasetyo@datacomm.co.id${RESET}" \
-    "${CYAN}cloudoperation.engineer@datacomm.co.id${RESET}"
-  pause
+  ui_intro "HELP" "$1${2:+  ${S_DOT}  shortcut $2}"
+}
+_h_sec()  { ui_section "$1"; }
+_h_txt()  { local l; for l in "$@"; do ui_line "$l"; done; }
+_h_bul()  { local l; for l in "$@"; do ui_line "${CYAN}${S_DOT}${RESET} $l"; done; }
+# an item starting with two spaces continues the previous one (no number/icon)
+_h_num()  {
+  local i=1 l
+  for l in "$@"; do
+    if [[ $l == "  "* ]]; then ui_line "  ${DIM}${l:2}${RESET}"; else ui_line "${CYAN}$i.${RESET} $l"; i=$((i+1)); fi
+  done
+}
+_h_tip()  {
+  local l
+  for l in "$@"; do
+    if [[ $l == "  "* ]]; then ui_line "  ${l:2}"; else ui_line "${YELLOW}${S_WARN}${RESET} $l"; fi
+  done
+}
+_h_end()  {
+  ui_bar
+  printf '%s%s%s  %sPress any key to go back to Help%s' "$GRAY" "$S_END" "$RESET" "$DIM" "$RESET"
+  read -rsn1 _ || true
+  echo
+}
+
+help_topic() {
+  case "$1" in
+  i) _h_page "Install agent" i
+     _h_sec "What it does";   _h_txt "Installs the Acronis backup agent and registers it to the portal."
+     _h_sec "When to use it"; _h_txt "A server that has no Acronis agent yet."
+     _h_sec "You need";       _h_bul "Registration token from the Acronis portal" "Root access (sudo)"
+     _h_sec "Steps"
+     _h_num "Installer: use a file already on this server, or download one" \
+            "  (download: pick portal + version; the CPU-matching file is chosen)" \
+            "Registration token (hidden while typing)" \
+            "Component (Enter = standard agent, right for most servers)" \
+            "Install runs with live output — 10 to 30 minutes is normal"
+     _h_sec "Result & files"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Install completed — agent vX is running\"" \
+            "Log and installer: ~/acronis-installer/"
+     _h_sec "Tips"
+     _h_tip "Do not press Ctrl-C while the installer runs." \
+            "Copy the .bin to ~/acronis-installer/ first to skip the download."
+     ;;
+  u) _h_page "Uninstall agent" u
+     _h_sec "What it does";   _h_txt "Removes the agent COMPLETELY: program, config, logs and registration."
+     _h_sec "When to use it"; _h_txt "The server is retired or should no longer be backed up."
+     _h_sec "Steps"
+     _h_num "Check the service list on screen" "Answer Yes to confirm (No = nothing happens)" \
+            "Wait for the uninstaller (about 1 minute)"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Uninstall completed\" after a short verification" \
+            "${YELLOW}${S_WARN}${RESET} \"traces remain\" = reboot the server and check again"
+     _h_sec "Tips"
+     _h_tip "Want the server to stay registered? Use Reinstall agent (e)." \
+            "Also delete the machine in the portal if it will not come back."
+     ;;
+  e) _h_page "Reinstall agent" e
+     _h_sec "What it does"
+     _h_txt "Removes the agent but KEEPS its config and portal registration," \
+            "then installs it again."
+     _h_sec "When to use it"
+     _h_bul "The agent is broken (services crash, backups keep failing)" \
+            "You want a clean reinstall without registering the server again"
+     _h_sec "Steps"
+     _h_num "Answer Yes to confirm" \
+            "Choose the installer (local file or download) — same as Install" \
+            "Token: press Enter to keep the existing registration" \
+            "Only now the old agent is removed, then installed again"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Reinstall completed — running again (registration kept)\""
+     _h_sec "Tips"
+     _h_tip "Cancel (Esc) before step 4 = the current agent is not touched."
+     ;;
+  s) _h_page "Check services" s
+     _h_sec "What it does";   _h_txt "Shows whether the 4 Acronis services are running."
+     _h_sec "When to use it"; _h_txt "First check when a backup fails or the machine is offline."
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Agent is healthy\"  = acronis_mms is running" \
+            "${RED}${S_ERR}${RESET} \"NOT healthy\"       = acronis_mms is down"
+     _h_sec "Tips"
+     _h_tip "acronis_kmod_service \"inactive\" is NORMAL — it only runs after" \
+            "  a kernel update to rebuild the snapapi module."
+     ;;
+  v) _h_page "Check components" v
+     _h_sec "What it does"
+     _h_txt "Lists what is installed: agent version, registered agents," \
+            "program folders and the snapapi kernel module."
+     _h_sec "When to use it"
+     _h_bul "After an install, to confirm what was put on the server" \
+            "Volume / disk backups fail (snapapi problem)"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} summary line with version, agents and snapapi" \
+            "${YELLOW}${S_WARN}${RESET} \"snapapi is NOT loaded\" = reboot the server, then check again"
+     ;;
+  a) _h_page "acropsh health check" a
+     _h_sec "What it does";   _h_txt "Runs Acronis' official Linux health check and makes an HTML report."
+     _h_sec "When to use it"; _h_txt "The agent misbehaves, or Acronis support asks for a health report."
+     _h_sec "You need";       _h_bul "python3 on the server" "Internet access to acronis.sharepoint.com"
+     _h_sec "Result & files"
+     _h_txt "${GREEN}${S_OK}${RESET} \"acropsh completed — health report: <path>\"" \
+            "Report: ~/acronis-installer/*-service_summary.html (readable over SFTP)"
+     _h_sec "Tips"
+     _h_tip "Download blocked? Get the zip in a browser, save it as" \
+            "  ~/acronis-installer/acropsh.zip and run this item again."
+     ;;
+  c) _h_page "CVT port checker" c
+     _h_sec "What it does";   _h_txt "Tests every network port the agent needs to reach the portal."
+     _h_sec "When to use it"; _h_txt "Registration fails or the machine is offline (firewall suspected)."
+     _h_sec "You need";       _h_bul "Your portal login and password (password is hidden)" "Your 2FA code, if 2FA is on"
+     _h_sec "Result & files"
+     _h_txt "${GREEN}${S_OK}${RESET} \"CVT completed\" — check the port results above it" \
+            "Log: ~/acronis-installer/cvt_<host>_<date>.log"
+     _h_sec "Tips"
+     _h_tip "\"Speed test skipped\" with 2FA is normal before the first backup."
+     ;;
+  r) _h_page "Collect sysinfo" r
+     _h_sec "What it does";   _h_txt "Creates the official Acronis system report (logs + configuration)."
+     _h_sec "When to use it"; _h_txt "Acronis support or the cloud team asks for a system report."
+     _h_sec "Result & files"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Report saved: <path>\"" \
+            "Folder: ~/acronis-installer/system_report_<date_time>/"
+     _h_sec "Tips"
+     _h_tip "It can take several minutes on servers with large logs." \
+            "Send it on with Transfer outputs (t)."
+     ;;
+  d) _h_page "Backup traffic debug" d
+     _h_sec "What it does"
+     _h_txt "Shows the agent's connections to the cloud and the live upload speed," \
+            "then gives a verdict."
+     _h_sec "When to use it"; _h_txt "A backup looks stuck (progress does not move in the portal)."
+     _h_sec "Steps"
+     _h_num "Start it WHILE the backup is running" "Watch a few lines (every 2 seconds)" "Press q for the verdict"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} healthy  = connection + upload OK; the cause is on the portal side" \
+            "${YELLOW}${S_WARN}${RESET} stalled  = connected but nothing is uploaded" \
+            "${RED}${S_ERR}${RESET} no connection = check firewall / network (then run CVT)"
+     ;;
+  t) _h_page "Transfer outputs" t
+     _h_sec "What it does"
+     _h_txt "Packs all logs and reports of this tool into one .tar.gz file" \
+            "and copies it to another server with SCP."
+     _h_sec "When to use it"; _h_txt "You need the logs on your jump host or laptop."
+     _h_sec "You need";       _h_bul "Destination host, SSH user and port" "SSH password — or Enter to use your SSH key"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Transfer OK: user@host:<folder>/<file>.tar.gz\""
+     _h_sec "Tips"
+     _h_tip "Installer .bin files are never included." \
+            "No write access in the destination folder? /tmp is used instead."
+     ;;
+  k) _h_page "Clean artifacts" k
+     _h_sec "What it does"
+     _h_txt "Deletes leftover files of this tool: CVT and acropsh downloads," \
+            "their logs and kept installer files."
+     _h_sec "When to use it"; _h_txt "After troubleshooting, to free disk space."
+     _h_sec "Result";         _h_txt "${GREEN}${S_OK}${RESET} \"Cleanup completed — N file(s) removed\""
+     _h_sec "Tips"
+     _h_tip "Only ~/acronis-installer/ and /tmp are touched — nothing else." \
+            "Reports (system_report_*, *.html) and the audit log are kept."
+     ;;
+  g) _h_page "Which feature should I use?"
+     _h_sec "Find your situation"
+     _h_guide() { ui_line "$(printf '%-40s' "$1") ${CYAN}${S_ARROW}${RESET} ${YELLOW}$2${RESET}  $3"; }
+     _h_guide "New server, no agent yet"                 i "Install agent"
+     _h_guide "Agent broken, keep the registration"      e "Reinstall agent"
+     _h_guide "Server retired"                           u "Uninstall agent"
+     _h_guide "Backup failed / machine offline"          s "Check services"
+     _h_guide "Not sure what is installed"               v "Check components"
+     _h_guide "Agent misbehaves, need full diagnosis"    a "acropsh health check"
+     _h_guide "Cannot register / firewall suspected"     c "CVT port checker"
+     _h_guide "Backup stuck in the portal"               d "Backup traffic debug"
+     _h_guide "Support asks for a system report"         r "Collect sysinfo"
+     _h_guide "Need the logs on another server"          t "Transfer outputs"
+     _h_guide "Free disk space after troubleshooting"    k "Clean artifacts"
+     ;;
+  o) _h_page "Keys & settings"
+     _h_sec "Keys"
+     _h_txt "$(printf '%-16s' 'up / down, j / k') move" \
+            "$(printf '%-16s' 'Enter')            select" \
+            "$(printf '%-16s' 'letter')           jump straight to that item" \
+            "$(printf '%-16s' 'y / n')            answer a Yes/No question" \
+            "$(printf '%-16s' 'Esc')              cancel / go back"
+     _h_sec "Settings (put them before the command)"
+     _h_txt "$(printf '%-18s' 'ACRONIS_ASCII=1') plain ASCII symbols (old fonts, PuTTY boxes)" \
+            "$(printf '%-18s' 'NO_COLOR=1') no colours" \
+            "$(printf '%-18s' 'ACRONIS_MODE=cli') install without questions (automation)"
+     _h_txt "${DIM}example: sudo ACRONIS_ASCII=1 ./installer-acronis.sh${RESET}" \
+            "${DIM}cli mode variables: see the README on GitHub${RESET}"
+     ;;
+  f) _h_page "Files & contact"
+     _h_sec "Where things are saved"
+     _h_txt "$(printf '%-34s' '~/acronis-installer/') all logs, reports, installers" \
+            "$(printf '%-34s' '~/acronis-installer/audit.log') every action of this tool" \
+            "$(printf '%-34s' "$AUDIT_LOG") root copy"
+     _h_sec "Need help?"
+     _h_txt "${CYAN}ipunk.prasetyo@datacomm.co.id${RESET}" \
+            "${CYAN}cloudoperation.engineer@datacomm.co.id${RESET}"
+     ;;
+  esac
+  _h_end
+}
+
+HELP_TOPICS=(
+  "g|Which feature should I use?|start here if unsure"
+  "i|Install agent|put the agent on a new server"
+  "u|Uninstall agent|remove the agent completely"
+  "e|Reinstall agent|fix a broken agent, keep registration"
+  "s|Check services|is the agent running?"
+  "v|Check components|what is installed?"
+  "a|acropsh health check|full official diagnosis"
+  "c|CVT port checker|firewall / network ports"
+  "r|Collect sysinfo|system report for support"
+  "d|Backup traffic debug|backup stuck in the portal"
+  "t|Transfer outputs|copy logs to another server"
+  "k|Clean artifacts|remove leftover files"
+  "o|Keys & settings|keyboard + ASCII / colour options"
+  "f|Files & contact|where files are saved, who to ask"
+  "q|Back to menu|"
+)
+HELP_LAST=0
+
+show_help() {
+  local sel key
+  while :; do
+    clear
+    ui_intro "HELP" "Acronis Agent Tools v$VERSION"
+    ui_line "${DIM}Pick a topic. Esc or q = back to the main menu.${RESET}"
+    ui_select sel "What do you need help with?" "$HELP_LAST" "${HELP_TOPICS[@]}" || return 0
+    HELP_LAST=$sel
+    key=${HELP_TOPICS[$sel]%%|*}
+    [[ $key == q ]] && return 0
+    help_topic "$key"
+  done
 }
 
 ##############  CLEANUP  ######################

@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.1.3-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.2.0-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -39,7 +39,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.1.3
+┌   ACRONIS AGENT TOOLS   v3.2.0
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -59,7 +59,7 @@ built for the Datacomm Cloud Business backup portal
 │  ○ d Backup traffic debug   live RX/TX monitor for stuck backups
 │  ○ t Transfer outputs       send logs + reports via SCP
 │  ○ k Clean artifacts        remove leftover tool files
-│  ○ h Help                   usage guide + contacts
+│  ○ h Help                   guide per feature + contacts
 │  ○ q Exit                   quit to the shell
 └  up/down move · enter select · esc cancel
 ```
@@ -133,7 +133,7 @@ Deletes only files this tool created: `cvt_*.log`, `acropsh_*.log/zip`, `backup_
 kept `CyberProtect_AgentFor*.bin` installers — in `~/acronis-installer/` and legacy `/tmp`. Nothing else is touched.
 
 ### Help `(h)` · Exit `(q)`
-Built-in usage guide (every option, key bindings, audit-trail location, contacts) · quit to the shell.
+Built-in guide: pick a topic from a one-screen list (same letters as the menu). Every feature has a short page — **What it does · When to use it · You need · Steps · Result & files · Tips**. Not sure where to start? **Which feature should I use?** maps a situation (e.g. "backup stuck in the portal") to the right feature. Also: **Keys & settings** and **Files & contact**. `Esc`/`q` back to the menu · `q` in the menu quits to the shell.
 
 </details>
 
@@ -159,14 +159,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.3/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.0/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.1.3"
+# readonly VERSION="3.2.0"
 ```
 
 ### From a clone
@@ -181,7 +181,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.3/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.0/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -268,6 +268,16 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.2.0</b> — Help rewritten: easy to read and understand</summary>
+
+* **Topic picker** that fits one screen, with the same shortcut letters as the main menu — the old Help was one 62-line wall of text whose top scrolled away.
+* **One short page per feature**, always the same layout: *What it does · When to use it · You need · Steps · Result & files · Tips* — in plain words (no "mode-600", "--no-purge" jargon).
+* New page **Which feature should I use?** — from a situation ("backup stuck in the portal", "agent broken, keep the registration", …) to the right menu item.
+* New pages **Keys & settings** (keys, `ACRONIS_ASCII`, `NO_COLOR`, cli mode) and **Files & contact**.
+* Every line fits an 80-column terminal; the picker remembers the last topic.
+
+</details>
 
 <details><summary><b>3.1.3</b> — FIX: Backup traffic debug reported "NO agent-to-cloud connection" during a running backup</summary>
 
