@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.2.0-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.2.1-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -39,7 +39,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.2.0
+┌   ACRONIS AGENT TOOLS   v3.2.1
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -129,8 +129,7 @@ Bundles logs + reports into one tarball and sends it via SCP (password via nativ
 Default destination is `acronis-collected` in the remote user's home. Installer `.bin` files are never included.
 
 ### Clean artifacts `(k)`
-Deletes only files this tool created: `cvt_*.log`, `acropsh_*.log/zip`, `backup_traffic_*.log`, `Linux64.zip`,
-kept `CyberProtect_AgentFor*.bin` installers — in `~/acronis-installer/` and legacy `/tmp`. Nothing else is touched.
+Lists the leftover files of this tool with their size — `cvt_*.log`, `acropsh_*.log/zip`, `acropsh.zip`, `backup_traffic_*.log`, `Linux64.zip`, temp folders `installer-tmp/`, `cvt_tool/`, `acropsh_x_*/` — in `~/acronis-installer/` and legacy `/tmp`, then asks **Delete the leftovers?** (default Yes). Kept `CyberProtect_AgentFor*.bin` installers are asked separately (**default No** — kept so Install / Reinstall can reuse them). A registration-token file left by an interrupted install is always shredded. Ends with `Cleanup completed — N item(s) removed, X freed`. Reports, install logs and the audit log are never touched.
 
 ### Help `(h)` · Exit `(q)`
 Built-in guide: pick a topic from a one-screen list (same letters as the menu). Every feature has a short page — **What it does · When to use it · You need · Steps · Result & files · Tips**. Not sure where to start? **Which feature should I use?** maps a situation (e.g. "backup stuck in the portal") to the right feature. Also: **Keys & settings** and **Files & contact**. `Esc`/`q` back to the menu · `q` in the menu quits to the shell.
@@ -159,14 +158,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.0/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.1/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.2.0"
+# readonly VERSION="3.2.1"
 ```
 
 ### From a clone
@@ -181,7 +180,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.0/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.1/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -268,6 +267,17 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.2.1</b> — FIX: Clean artifacts deleted kept installers without asking</summary>
+
+* **Preview + confirm**: the leftovers are listed with their size and total before anything is deleted; *Delete the leftovers?* defaults to Yes.
+* **Installer `.bin` files are asked separately, default No** — before, Clean deleted the installer you chose to keep, so the next Install / Reinstall had to download ~1 GB again (breaking the local-installer reuse of 3.1.0).
+* Temp folders (`installer-tmp/`, `cvt_tool/`) are now listed and counted — before they were removed silently, and the result could say "nothing to clean".
+* Also cleans `acropsh_x_*/` folders and `acropsh.zip` left by an interrupted acropsh run.
+* A **registration-token options-file** left by an interrupted install (SSH drop, kill -9, power loss) is always shredded — before it stayed on disk.
+* Final line: `Cleanup completed — N item(s) removed, X freed`, or *Cleanup cancelled — nothing was deleted*; failures are reported (`could not remove …`). Audit log records the counts.
+
+</details>
 
 <details><summary><b>3.2.0</b> — Help rewritten: easy to read and understand</summary>
 

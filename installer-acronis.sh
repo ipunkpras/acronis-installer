@@ -1,6 +1,13 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.2.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.2.1"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.2.1 — Clean artifacts: preview + confirm. Before it deleted at once,
+#   incl. the installer .bin the user chose to KEEP (breaking the local-
+#   installer reuse), removed installer-tmp/ + cvt_tool/ without listing
+#   or counting them, and left a token options-file from an interrupted
+#   install and acropsh_x_* folders behind. Now: list with sizes, "Delete
+#   leftovers?" (default Yes), "Delete installer .bin too?" (default No),
+#   leftover token files always shredded, "N item(s) removed, X freed".
 # 3.2.0 — Help rewritten for readability: a one-screen topic picker
 #   (same shortcut letters as the menu) instead of a 62-line wall of text;
 #   one short page per feature with the same layout every time (What it
@@ -2067,13 +2074,19 @@ help_topic() {
      ;;
   k) _h_page "Clean artifacts" k
      _h_sec "What it does"
-     _h_txt "Deletes leftover files of this tool: CVT and acropsh downloads," \
-            "their logs and kept installer files."
+     _h_txt "Shows the leftover files of this tool (CVT / acropsh downloads, logs," \
+            "temp folders) with their size, and deletes them after you confirm."
      _h_sec "When to use it"; _h_txt "After troubleshooting, to free disk space."
-     _h_sec "Result";         _h_txt "${GREEN}${S_OK}${RESET} \"Cleanup completed — N file(s) removed\""
+     _h_sec "Steps"
+     _h_num "Check the list and the total size" \
+            "Delete the leftovers? (Enter = Yes)" \
+            "Delete the installer .bin too? (Enter = No, kept for reuse)"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Cleanup completed — N item(s) removed, X MB freed\""
      _h_sec "Tips"
-     _h_tip "Only ~/acronis-installer/ and /tmp are touched — nothing else." \
-            "Reports (system_report_*, *.html) and the audit log are kept."
+     _h_tip "A token file left by an interrupted install is always shredded." \
+            "Reports (system_report_*, *.html), install logs and the audit log" \
+            "  are kept. Only ~/acronis-installer/ and /tmp are looked at."
      ;;
   g) _h_page "Which feature should I use?"
      _h_sec "Find your situation"
@@ -2152,25 +2165,102 @@ show_help() {
 
 ##############  CLEANUP  ######################
 cleanup() {
-  local -a removed=()
-  info "Cleaning tool artifacts (~/acronis-installer + legacy /tmp) ..."
-  # narrow patterns + parens (find precedence) — never touch other zips
-  mapfile -t removed < <(
-    find /tmp -maxdepth 1 -type f \
-         \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
-            -o -name 'Linux64.zip' -o -name 'CyberProtect_AgentFor*.bin' \) -print -delete 2>/dev/null
-    find "$OUT_DIR" -maxdepth 1 -type f \
-         \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
-            -o -name 'Linux64.zip' -o -name 'CyberProtect_AgentFor*.bin' \) -print -delete 2>/dev/null
-  )
-  rm -rf "$OUT_DIR/installer-tmp" "$OUT_DIR/cvt_tool" 2>/dev/null
-  local f
-  for f in ${removed[@]+"${removed[@]}"}; do ui_line "${DIM}removed $f${RESET}"; done
-  ui_bar
-  if (( ${#removed[@]} > 0 )); then
-    success "${BOLD}Cleanup completed${RESET} — ${#removed[@]} file(s) removed"
-  else
+  # 3.2.1: preview + confirm. Before, it deleted at once — including the
+  # installer .bin the user chose to KEEP (breaks the local-installer reuse
+  # of 3.1.0), removed installer-tmp/ and cvt_tool/ silently (not listed or
+  # counted: "nothing to clean" while folders went away), and left a token
+  # options-file from an interrupted install and acropsh_x_* folders behind.
+  local -a junk=() bins=() toks=() all=()
+  local f sz total=0 bin_total=0 ans del_bins=0 freed=0 tok_done=0
+  local pat='-name cvt_*.log -o -name acropsh_*.log -o -name acropsh_*.zip -o -name acropsh.zip -o -name backup_traffic_*.log -o -name Linux64.zip'
+
+  # 1. tool leftovers: ~/acronis-installer (files + temp folders), and the
+  #    legacy /tmp locations of older versions (files only, narrow names)
+  mapfile -t junk < <(
+    { set -f
+      find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) 2>/dev/null
+      find /tmp -maxdepth 1 -type f \( $pat \) 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 -name '.cvt_in.*' 2>/dev/null
+    } | sort -u)
+  # 2. installer files — kept on purpose for reuse, so asked separately.
+  #    /tmp is included because 2.x downloaded there; default answer is No,
+  #    so a file the user put there is never deleted without a Yes.
+  mapfile -t bins < <(find "$OUT_DIR" /tmp -maxdepth 1 -type f -name 'CyberProtect_AgentFor*.bin' 2>/dev/null | sort -u)
+
+  # 0. a registration-token options-file left by an interrupted install
+  #    (normally shredded at the end of the install or by the EXIT trap) is
+  #    a secret on disk: always shredded, no question asked.
+  mapfile -t toks < <(find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null | sort -u)
+
+  _cl_size() { du -sb "$1" 2>/dev/null | awk '{print $1}' || du -sk "$1" 2>/dev/null | awk '{print $1 * 1024}'; }
+
+  ui_section "Clean artifacts" "~/acronis-installer + legacy /tmp"
+  for f in "${toks[@]}"; do
+    if command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"; else rm -f "$f"; fi
+    [[ -e $f ]] || tok_done=$((tok_done + 1))
+  done
+  (( tok_done )) && ui_line "${YELLOW}${S_WARN}${RESET} shredded $tok_done leftover registration-token file(s) from an interrupted install"
+  if (( ${#junk[@]} == 0 && ${#bins[@]} == 0 )); then
+    (( tok_done )) && { ui_bar; success "${BOLD}Cleanup completed${RESET} — token file shredded, nothing else to clean"; pause; return 0; }
+    ui_line "${DIM}nothing found${RESET}"
+    ui_bar
     success "${BOLD}Cleanup completed${RESET} — nothing to clean, no leftover files found"
+    pause; return 0
+  fi
+
+  if (( ${#junk[@]} )); then
+    ui_line "${BOLD}Leftovers${RESET} ${DIM}(logs, downloads, temp folders)${RESET}"
+    for f in "${junk[@]}"; do
+      sz=$(_cl_size "$f"); total=$((total + ${sz:-0}))
+      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  ${f/#$HOME/\~}$([[ -d $f ]] && echo /)"
+    done
+    ui_line "  ${DIM}$(printf '%8s' "$(_ui_human "$total")")  total, ${#junk[@]} item(s)${RESET}"
+  fi
+  if (( ${#bins[@]} )); then
+    ui_line "${BOLD}Installer files${RESET} ${DIM}(kept for reuse by Install / Reinstall)${RESET}"
+    for f in "${bins[@]}"; do
+      sz=$(_cl_size "$f"); bin_total=$((bin_total + ${sz:-0}))
+      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  ${f/#$HOME/\~}"
+    done
+  fi
+
+  # confirmations
+  if (( ${#junk[@]} )); then
+    ui_confirm ans "Delete the ${#junk[@]} leftover item(s) ($(_ui_human "$total"))?" y || ans=n
+    [[ $ans == y ]] || junk=()
+  fi
+  if (( ${#bins[@]} )); then
+    ui_confirm ans "Delete ${#bins[@]} installer file(s) too ($(_ui_human "$bin_total"))? Next install downloads again" n || ans=n
+    [[ $ans == y ]] && del_bins=1
+  fi
+  all=("${junk[@]}")
+  (( del_bins )) && all+=("${bins[@]}")
+  if (( ${#all[@]} == 0 )); then
+    ui_bar
+    info "Cleanup cancelled — nothing was deleted."
+    pause; return 0
+  fi
+
+  # delete
+  local ok=0 failed=0
+  for f in "${all[@]}"; do
+    sz=$(_cl_size "$f")
+    rm -rf -- "$f" 2>/dev/null
+    if [[ -e $f || -p $f ]]; then
+      failed=$((failed + 1)); ui_line "${RED}${S_CROSS}${RESET} could not remove ${f/#$HOME/\~}"
+    else
+      ok=$((ok + 1)); freed=$((freed + ${sz:-0})); ui_line "${DIM}${S_CHECK} removed ${f/#$HOME/\~}${RESET}"
+    fi
+  done
+  (( ${#bins[@]} && ! del_bins )) && ui_line "${DIM}installer kept: ${#bins[@]} file(s)${RESET}"
+  audit "CLEANUP: removed=$ok failed=$failed freed=$freed bins_deleted=$del_bins"
+
+  ui_bar
+  if (( failed )); then
+    warn "${BOLD}Cleanup finished with errors${RESET} — $ok item(s) removed, $failed could not be removed (run as root?)"
+  else
+    success "${BOLD}Cleanup completed${RESET} — $ok item(s) removed, $(_ui_human "$freed") freed"
   fi
   pause
 }
