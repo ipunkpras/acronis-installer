@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.3.0-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.4.0-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -32,6 +32,7 @@ built for the Datacomm Cloud Business backup portal
 | 📊 | **Validated downloads** | Real progress bar, exit-code + size check, atomic `.tmp → move` |
 | ⚙️ | **Robust install** | Live output, 30 s heartbeat, real exit code — no fake “completed” |
 | 🩺 | **Built-in diagnostics** | CVT (MSP Port Checker) + acropsh health check, downloaded on demand |
+| 📜 | **Service log collector** | Agent logs of a time range + on-screen findings (stopped services, ERROR lines, snapapi, disk, clock) in one `.tar.gz` |
 | 🔒 | **Password-safe CVT** | Password input is hidden — never echoed to screen or shell history |
 | 🧹 | **Safe cleanup** | Removes only this tool’s temp files — never touches unrelated `/tmp` data |
 
@@ -40,7 +41,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.3.0
+┌   ACRONIS AGENT TOOLS   v3.4.0
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -58,6 +59,7 @@ built for the Datacomm Cloud Business backup portal
 │  ○ a acropsh health check   official Acronis health check
 │  ○ c CVT port checker       MSP ports to the portal
 │  ○ r Collect sysinfo        official system report (KB)
+│  ○ l Collect service logs   agent logs + anomaly summary
 │  ○ d Backup traffic debug   live RX/TX monitor for stuck backups
 │  ○ t Transfer outputs       send logs + reports via SCP
 │  ○ k Clean artifacts        remove leftover tool files
@@ -133,11 +135,23 @@ You enter your portal login; the password is **masked**. 2FA OTP prompts are rel
 Official Acronis system report (`systeminfo` binary, `acrocmd sysinfo` fallback for older agents), copied to
 `~/acronis-installer/system_report_<timestamp>/`. Only a report created by *this* run counts as success.
 
+### Collect service logs `(l)`
+Fast, time-limited log bundle for our own troubleshooting when the agent behaves oddly (for Acronis support use **Collect sysinfo**).
+1. **Time range** — 24 hours, **3 days** (default), 7 days or all logs.
+2. **Collect** — every source that does not exist is skipped and shown as *not found*:
+   * Acronis log files changed in the range (incl. rotated) from the folders in the Acronis KB [*Acronis Cyber Protect log locations*](https://care.acronis.com/s/article/60371-Acronis-Cyber-Backup-12-5-logs-locations?language=en_US): `/var/lib/Acronis/BackupAndRecovery/MMS/` (`mms.*.log`, `zmq_client_sessions.*.log`), `/var/lib/Acronis/ServiceProcess/logs/`, `/var/log/Acronis/`, `/opt/acronis/`
+   * `systemctl status` + `journalctl` of `aakore`, `acronis_mms`, `acronis_schedule`, `acronis_kmod_service`
+   * kernel: `uname`, snapapi module (`lsmod`, `dkms status`) and snapapi kernel messages
+   * system: OS release, disk (`/`, `/var`, `/tmp`), memory, uptime, time sync, portal reachability (443)
+   * this tool's install logs + audit log
+3. **Findings** on screen: stopped services, snapapi not loaded, portal unreachable, `/var` under 1 GB free, clock not NTP-synchronized, and ERROR/FATAL line counts per log file.
+4. **Package** — `~/acronis-installer/service_logs_<host>_<timestamp>.tar.gz` with a `SUMMARY.txt` (findings + the last error lines). Max 200 MB of logs; a log above 50 MB keeps its last 50 MB. The token options-file is never included. Send it with **Transfer outputs**.
+
 ### Backup traffic debug `(d)`
 Lists the Acronis agent's connections to the cloud (peer + process: `mms`/`aakore` to ports 443, 8443, 44445, 55556, 7770–7800 or the portal IPs — unrelated HTTPS is ignored), then live RX/TX on the default-route NIC with the agent connection count; press `q` for a verdict (healthy / upload stalled / no connection).
 
 ### Transfer outputs `(t)`
-Bundles logs + reports into one tarball and sends it via SCP (password via native `SSH_ASKPASS`, or SSH key).
+Bundles logs + reports (incl. `service_logs_*.tar.gz`) into one tarball and sends it via SCP (password via native `SSH_ASKPASS`, or SSH key).
 Default destination is `acronis-collected` in the remote user's home. Installer `.bin` files are never included.
 
 ### Clean artifacts `(k)`
@@ -170,14 +184,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.3.0/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.3.0"
+# readonly VERSION="3.4.0"
 ```
 
 ### From a clone
@@ -192,7 +206,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.3.0/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -279,6 +293,16 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.4.0</b> — NEW: Collect service logs</summary>
+
+* **NEW menu item `l` Collect service logs** — the agent's service logs of a time range (24 h / 3 days / 7 days / all) in one `service_logs_<host>_<timestamp>.tar.gz`, with an on-screen **Findings** summary: stopped services, snapapi not loaded, portal unreachable, `/var` low on space, clock not synchronized, ERROR/FATAL lines per log.
+* Sources: Acronis log folders from KB 60371 (each checked at run time), systemd status + journal of the 4 services, snapapi kernel messages, OS / disk / memory / time / portal context, this tool's logs. `SUMMARY.txt` inside the bundle; 200 MB cap; token file never included.
+* **Transfer outputs** now includes these bundles.
+* Help: new page *Collect service logs*; *Which feature should I use?* lists it.
+* Bash 4.2 (RHEL/CentOS 7) safety: empty arrays in the new Clean artifacts / log collector code no longer trip `set -u`.
+
+</details>
 
 <details><summary><b>3.3.0</b> — NEW: Re-register agent (official Acronis steps)</summary>
 

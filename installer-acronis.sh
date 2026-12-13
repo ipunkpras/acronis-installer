@@ -1,6 +1,16 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.3.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.4.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.4.0 — NEW menu item "l Collect service logs": Acronis service logs of
+#   a time range (24 h / 3 days / 7 days / all) from the KB 60371 log
+#   folders, systemd status + journal of the 4 services, snapapi kernel
+#   messages, OS / disk / memory / time-sync / portal context and the
+#   tool logs, packed into service_logs_<host>_<ts>.tar.gz with SUMMARY.txt
+#   (200 MB cap, files > 50 MB keep their tail, token never included).
+#   On-screen Findings: stopped services, snapapi missing, portal
+#   unreachable, /var low on space, clock not synced, ERROR/FATAL lines per
+#   log. Transfer outputs now includes these bundles. Empty-array
+#   expansions in the 3.2.1 / 3.4.0 code guarded for bash 4.2 (set -u).
 # 3.3.0 — NEW menu item "g Re-register agent": register the installed agent
 #   again with a new token (other tenant / portal, offline or deleted
 #   machine) WITHOUT reinstalling. Follows the official Acronis docs
@@ -713,6 +723,7 @@ MENU_ITEMS=(
   "a|acropsh health check|official Acronis health check"
   "c|CVT port checker|MSP ports to the portal"
   "r|Collect sysinfo|official system report (KB)"
+  "l|Collect service logs|agent logs + anomaly summary"
   "d|Backup traffic debug|live RX/TX monitor for stuck backups"
   "t|Transfer outputs|send logs + reports via SCP"
   "k|Clean artifacts|remove leftover tool files"
@@ -748,6 +759,7 @@ show_main_menu() {
     a) audit "MENU: acropsh start"; run_acropsh && audit "ACTION acropsh: OK" || { audit "ACTION acropsh: FAILED"; };;
     c) audit "MENU: cvt start"; run_cvt_tool && audit "ACTION cvt: OK" || { audit "ACTION cvt: FAILED"; };;
     r) audit "MENU: collect sysinfo start"; collect_sysinfo && audit "ACTION collect_sysinfo: OK" || { audit "ACTION collect_sysinfo: FAILED"; };;
+    l) audit "MENU: collect service logs start"; collect_service_logs && audit "ACTION collect_service_logs: OK" || { audit "ACTION collect_service_logs: FAILED"; };;
     d) audit "MENU: backup traffic debug start"; run_backup_traffic_debug && audit "ACTION backup_traffic_debug: OK" || { audit "ACTION backup_traffic_debug: FAILED"; };;
     t) audit "MENU: transfer outputs start"; transfer_outputs && audit "ACTION transfer_outputs: OK" || { audit "ACTION transfer_outputs: FAILED"; };;
     k) audit "MENU: cleanup artifacts"; cleanup;;
@@ -1629,6 +1641,210 @@ collect_sysinfo() {
   return 1
 }
 
+##############  COLLECT SERVICE LOGS  ##########
+# 3.4.0: quick, time-limited bundle of the agent's service logs + an
+# on-screen anomaly summary, for our own troubleshooting (Collect sysinfo,
+# r, stays the full official report for Acronis support).
+# Log folders per the Acronis KB "Acronis Cyber Protect log locations"
+# (KB 60371): MMS logs (mms.*.log, zmq_client_sessions.*.log — agent <->
+# management server), service process logs, /var/log/Acronis, /opt/acronis.
+# The KB page only renders with JavaScript, so every folder is checked at
+# run time and skipped when absent (paths differ between agent versions).
+SVC_LOG_ROOTS=(
+  /var/lib/Acronis/BackupAndRecovery/MMS
+  /var/lib/Acronis/ServiceProcess/logs
+  /var/log/Acronis
+  /opt/acronis
+)
+SVC_LOG_UNITS=(aakore acronis_mms acronis_schedule acronis_kmod_service)
+SVC_LOG_MAX=$(( 200 * 1024 * 1024 ))    # bundle cap before compression
+SVC_LOG_FILE_MAX=$(( 50 * 1024 * 1024 )) # one file larger than this: keep its tail
+
+collect_service_logs() {
+  local sel days since_epoch since_str ts host name stage bundle f rel sz total=0 n_files=0 n_trunc=0 n_skip=0
+  local -a files=() findings=() errfiles=()
+  host=$(hostname); ts=$(date +%Y%m%d_%H%M%S)
+  name="service_logs_${host}_${ts}"
+
+  info "Collects the Acronis service logs of a time range + an anomaly summary."
+  ui_line "${DIM}Fast, for our own troubleshooting. For Acronis support use Collect sysinfo (r).${RESET}"
+  STEP_N=0; STEP_TOTAL=4
+
+  # 1. time range
+  step "Time range"
+  ui_select sel "Logs from the last ..." 1 \
+    "|24 hours|" "|3 days|default" "|7 days|" "|All logs|can be large" \
+    || { warn "Log collection cancelled — nothing collected."; pause; return 1; }
+  case $sel in 0) days=1;; 1) days=3;; 2) days=7;; *) days=0;; esac
+  if (( days )); then
+    since_epoch=$(( $(date +%s) - days * 86400 ))
+  else
+    since_epoch=0
+  fi
+  since_str=$(date -d "@$since_epoch" '+%Y-%m-%d %H:%M:%S')
+
+  stage=$(mktemp -d) || { error "Cannot create a temp folder"; pause; return 1; }
+  mkdir -p "$stage/$name"/{acronis,systemd,kernel,system,tool}
+  local S="$stage/$name"
+
+  # 2. collect
+  step "Collecting"
+  # 2a. Acronis log files changed in the range (incl. rotated), newest first
+  local root found_roots=0
+  for root in "${SVC_LOG_ROOTS[@]}"; do
+    if [[ -d $root ]]; then
+      found_roots=$((found_roots + 1))
+    else
+      ui_line "${DIM}${S_OFF} not found: $root${RESET}"
+    fi
+  done
+  mapfile -t files < <(
+    for root in "${SVC_LOG_ROOTS[@]}"; do
+      [[ -d $root ]] || continue
+      find "$root" -maxdepth 5 -type f \( -name '*.log' -o -name '*.log.[0-9]*' -o -name '*.log.gz' \) \
+           -newermt "$since_str" -printf '%T@\t%s\t%p\n' 2>/dev/null
+    done | sort -t$'\t' -k1,1nr | awk -F'\t' '!seen[$3]++ {print $2 "\t" $3}')
+  local line
+  for line in ${files[@]+"${files[@]}"}; do
+    sz=${line%%$'\t'*}; f=${line#*$'\t'}
+    rel="$S/acronis${f}"
+    if (( total >= SVC_LOG_MAX )); then
+      n_skip=$((n_skip + 1)); echo "$f (skipped: bundle cap reached)" >> "$S/acronis/_skipped.txt"; continue
+    fi
+    mkdir -p "$(dirname "$rel")"
+    if (( sz > SVC_LOG_FILE_MAX )); then
+      tail -c "$SVC_LOG_FILE_MAX" "$f" > "$rel" 2>/dev/null; sz=$SVC_LOG_FILE_MAX
+      n_trunc=$((n_trunc + 1)); echo "$f (kept the last 50 MB)" >> "$S/acronis/_truncated.txt"
+    else
+      cp -p "$f" "$rel" 2>/dev/null || continue
+    fi
+    total=$((total + sz)); n_files=$((n_files + 1))
+  done
+  local extra=""
+  (( n_trunc )) && extra+=" ${S_DOT} $n_trunc truncated to 50 MB"
+  (( n_skip ))  && extra+=" ${S_DOT} $n_skip skipped (200 MB cap)"
+  ui_line "${GREEN}${S_CHECK}${RESET} Acronis logs: $n_files file(s), $(_ui_human "$total")$extra"
+
+  # 2b. systemd units
+  local u
+  for u in "${SVC_LOG_UNITS[@]}"; do
+    systemctl status "$u" --no-pager -l > "$S/systemd/status_$u.txt" 2>&1
+    command -v journalctl >/dev/null 2>&1 && \
+      journalctl -u "$u" --since "$since_str" --no-pager > "$S/systemd/journal_$u.log" 2>&1
+  done
+  ui_line "${GREEN}${S_CHECK}${RESET} systemd: status + journal of ${#SVC_LOG_UNITS[@]} services"
+
+  # 2c. kernel / snapapi
+  {
+    echo "== uname -a"; uname -a
+    echo; echo "== lsmod | grep snapapi"; lsmod 2>/dev/null | grep -i snapapi || echo "(snapapi not loaded)"
+    echo; echo "== dkms status"; command -v dkms >/dev/null 2>&1 && dkms status 2>&1 || echo "(dkms not installed)"
+  } > "$S/kernel/kernel.txt" 2>&1
+  { dmesg 2>/dev/null | grep -i snapapi
+    command -v journalctl >/dev/null 2>&1 && journalctl -k --since "$since_str" --no-pager 2>/dev/null | grep -i snapapi
+  } > "$S/kernel/snapapi_messages.log"
+  ui_line "${GREEN}${S_CHECK}${RESET} kernel: version, snapapi module + messages"
+
+  # 2d. system context
+  local portal_ok=0 ntp=unknown var_free_kb
+  timeout 3 bash -c "exec 3<>/dev/tcp/${PORTAL_HOST}/443" 2>/dev/null && portal_ok=1
+  if command -v timedatectl >/dev/null 2>&1; then
+    ntp=$(timedatectl show -p NTPSynchronized --value 2>/dev/null)
+    [[ -z $ntp ]] && ntp=$(timedatectl 2>/dev/null | awk -F': *' '/synchronized/ {print $2; exit}')
+    [[ -z $ntp ]] && ntp=unknown
+  fi
+  var_free_kb=$(df -Pk /var 2>/dev/null | awk 'NR==2 {print $4}')
+  {
+    echo "== collected $(date '+%F %T %Z') on $host, range: since $since_str"
+    echo; echo "== /etc/os-release"; cat /etc/os-release 2>/dev/null
+    echo; echo "== uptime"; uptime
+    echo; echo "== df -h"; df -h / /var /tmp 2>/dev/null
+    echo; echo "== free -m"; free -m 2>/dev/null
+    echo; echo "== timedatectl"; timedatectl 2>/dev/null || echo "(not available)"
+    echo; echo "== portal ${PORTAL_HOST}:443"; (( portal_ok )) && echo reachable || echo UNREACHABLE
+  } > "$S/system/system.txt" 2>&1
+  ui_line "${GREEN}${S_CHECK}${RESET} system: OS, disk, memory, time sync, portal reachability"
+
+  # 2e. this tool's own logs (never the token options-file)
+  find "$OUT_DIR" -maxdepth 1 -type f \( -name 'acronis-install-*.log' -o -name 'audit.log' \) \
+       -exec cp -p {} "$S/tool/" \; 2>/dev/null
+  ui_line "${GREEN}${S_CHECK}${RESET} tool: install logs + audit log"
+
+  # 3. anomaly summary
+  step "Findings"
+  for u in aakore acronis_mms acronis_schedule; do
+    systemctl is-active --quiet "$u" 2>/dev/null || findings+=("${RED}${S_CROSS}${RESET} $u is not active")
+  done
+  lsmod 2>/dev/null | grep -q '^snapapi' || findings+=("${RED}${S_CROSS}${RESET} snapapi kernel module not loaded (volume backups fail)")
+  (( portal_ok )) || findings+=("${RED}${S_CROSS}${RESET} portal ${PORTAL_HOST}:443 unreachable")
+  [[ -n $var_free_kb ]] && (( var_free_kb < 1048576 )) && \
+    findings+=("${YELLOW}${S_WARN}${RESET} only $(_ui_human $((var_free_kb * 1024))) free on /var (logs and DB live there)")
+  [[ $ntp == no ]] && findings+=("${YELLOW}${S_WARN}${RESET} system clock not NTP-synchronized (cloud connections can fail)")
+
+  # ERROR / FATAL lines per collected Acronis log (plain-text files only)
+  local cnt rx='(^|[^A-Za-z])(ERROR|Error|FATAL|Fatal|CRITICAL|Critical)([^A-Za-z]|$)'
+  while IFS= read -r f; do
+    [[ $f == *.gz ]] && continue
+    cnt=$(grep -cE "$rx" "$f" 2>/dev/null); cnt=${cnt:-0}
+    (( cnt > 0 )) && errfiles+=("$cnt"$'\t'"$f")
+  done < <(find "$S/acronis" -type f ! -name '_*.txt' 2>/dev/null)
+  {
+    echo "Acronis service log collection — $host — $(date '+%F %T %Z')"
+    echo "Range: since $since_str ($( (( days )) && echo "$days day(s)" || echo all))"
+    echo
+    echo "== Findings"
+    if (( ${#findings[@]} )); then printf '%s\n' "${findings[@]}" | sed 's/\x1b\[[0-9;]*m//g'; else echo "none"; fi
+    echo
+    echo "== ERROR/FATAL lines per log file"
+    if (( ${#errfiles[@]} )); then
+      printf '%s\n' "${errfiles[@]}" | sort -t$'\t' -k1,1nr | sed "s|$S/acronis||"
+      echo
+      echo "== Last ERROR/FATAL lines of the 5 files with the most errors"
+      printf '%s\n' "${errfiles[@]}" | sort -t$'\t' -k1,1nr | head -5 | cut -f2 | while read -r f; do
+        echo "-- ${f#$S/acronis}"; grep -E "$rx" "$f" | tail -n 4
+      done
+    else
+      echo "none"
+    fi
+  } > "$S/SUMMARY.txt"
+
+  local fl
+  for fl in ${findings[@]+"${findings[@]}"}; do ui_line "$fl"; done
+  if (( ${#errfiles[@]} )); then
+    local c p
+    while IFS=$'\t' read -r c p; do
+      ui_line "${YELLOW}${S_WARN}${RESET} $c ERROR/FATAL line(s) in ${p#$S/acronis}"
+    done < <(printf '%s\n' "${errfiles[@]}" | sort -t$'\t' -k1,1nr | head -5)
+    (( ${#errfiles[@]} > 5 )) && ui_line "${DIM}... and $(( ${#errfiles[@]} - 5 )) more file(s) — see SUMMARY.txt${RESET}"
+  fi
+  local n_find=$(( ${#findings[@]} + ${#errfiles[@]} ))
+  (( n_find == 0 )) && ui_line "${GREEN}${S_CHECK}${RESET} services active ${S_DOT} snapapi loaded ${S_DOT} portal reachable ${S_DOT} no ERROR lines"
+  (( found_roots == 0 )) && ui_line "${YELLOW}${S_WARN}${RESET} no Acronis log folder found — is the agent installed?"
+
+  # 4. package
+  step "Package"
+  bundle="$OUT_DIR/$name.tar.gz"
+  if tar -czf "$bundle" -C "$stage" "$name" 2>/dev/null; then
+    rm -rf "$stage"
+    sz=$(du -h "$bundle" 2>/dev/null | cut -f1)
+    ui_line "${GREEN}${S_CHECK}${RESET} $bundle ${DIM}($sz, SUMMARY.txt inside)${RESET}"
+    audit "service logs: $bundle files=$n_files findings=$n_find range=${days:-all}d"
+    ui_bar
+    if (( n_find )); then
+      warn "${BOLD}Log collection completed${RESET} — $n_find finding(s) above, bundle $sz: $bundle"
+    else
+      success "${BOLD}Log collection completed${RESET} — no anomalies found, bundle $sz: $bundle"
+    fi
+    ui_line "${DIM}Send it with Transfer outputs (t), or read SUMMARY.txt inside the bundle.${RESET}"
+    pause; return 0
+  fi
+  rm -rf "$stage"
+  audit "service logs: FAILED to create $bundle"
+  ui_bar
+  error "${BOLD}Log collection FAILED${RESET} — could not create $bundle (disk full?)"
+  pause; return 1
+}
+
 ##############  TRANSFER OUTPUTS  #############
 # 2.9.15: ship all tool outputs (logs + sysinfo reports) to another host via
 # SCP as one tarball. Acronis installer .bin files are NEVER included.
@@ -1643,7 +1859,7 @@ transfer_outputs() {
   files=$(find "$OUT_DIR" -maxdepth 1 \
     \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' \
        -o -name 'backup_traffic_*.log' -o -name 'acronis-install-*.log' \
-       -o -name '*-service_summary.html' -o -name 'system_report_*' \) -print 2>/dev/null | sort)
+       -o -name '*-service_summary.html' -o -name 'system_report_*' -o -name 'service_logs_*.tar.gz' \) -print 2>/dev/null | sort)
   if [[ -z $files ]]; then
     error "No output files found in $OUT_DIR"
     ui_line "${DIM}Run the tools first (CVT / acropsh / Collect sysinfo)${RESET}"
@@ -2215,6 +2431,26 @@ help_topic() {
      _h_tip "It can take several minutes on servers with large logs." \
             "Send it on with Transfer outputs (t)."
      ;;
+  l) _h_page "Collect service logs" l
+     _h_sec "What it does"
+     _h_txt "Gathers the Acronis service logs of a time range into one .tar.gz" \
+            "and shows what looks wrong (stopped services, ERROR lines, ...)."
+     _h_sec "When to use it"
+     _h_bul "The agent behaves oddly and you want to look at its logs yourself" \
+            "The cloud team asks for the agent logs"
+     _h_sec "Steps"
+     _h_num "Pick the time range (Enter = last 3 days)" \
+            "Wait a few seconds while the logs are collected" \
+            "Read the Findings on screen"
+     _h_sec "Result & files"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Log collection completed — no anomalies found\"" \
+            "${YELLOW}${S_WARN}${RESET} \"... N finding(s)\" = check the list above it" \
+            "Bundle: ~/acronis-installer/service_logs_<host>_<date>.tar.gz" \
+            "  (SUMMARY.txt inside lists the findings and the last errors)"
+     _h_sec "Tips"
+     _h_tip "Full official report for Acronis support? Use Collect sysinfo (r)." \
+            "Send the bundle with Transfer outputs (t). Max 200 MB of logs."
+     ;;
   d) _h_page "Backup traffic debug" d
      _h_sec "What it does"
      _h_txt "Shows the agent's connections to the cloud and the live upload speed," \
@@ -2267,6 +2503,7 @@ help_topic() {
      _h_guide "Agent misbehaves, need full diagnosis"    a "acropsh health check"
      _h_guide "Cannot register / firewall suspected"     c "CVT port checker"
      _h_guide "Backup stuck in the portal"               d "Backup traffic debug"
+     _h_guide "Agent acts strange, need its logs"        l "Collect service logs"
      _h_guide "Support asks for a system report"         r "Collect sysinfo"
      _h_guide "Need the logs on another server"          t "Transfer outputs"
      _h_guide "Free disk space after troubleshooting"    k "Clean artifacts"
@@ -2309,6 +2546,7 @@ HELP_TOPICS=(
   "a|acropsh health check|full official diagnosis"
   "c|CVT port checker|firewall / network ports"
   "r|Collect sysinfo|system report for support"
+  "l|Collect service logs|agent logs + what looks wrong"
   "d|Backup traffic debug|backup stuck in the portal"
   "t|Transfer outputs|copy logs to another server"
   "k|Clean artifacts|remove leftover files"
@@ -2365,7 +2603,7 @@ cleanup() {
   _cl_size() { du -sb "$1" 2>/dev/null | awk '{print $1}' || du -sk "$1" 2>/dev/null | awk '{print $1 * 1024}'; }
 
   ui_section "Clean artifacts" "~/acronis-installer + legacy /tmp"
-  for f in "${toks[@]}"; do
+  for f in ${toks[@]+"${toks[@]}"}; do
     if command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"; else rm -f "$f"; fi
     [[ -e $f ]] || tok_done=$((tok_done + 1))
   done
@@ -2403,7 +2641,7 @@ cleanup() {
     ui_confirm ans "Delete ${#bins[@]} installer file(s) too ($(_ui_human "$bin_total"))? Next install downloads again" n || ans=n
     [[ $ans == y ]] && del_bins=1
   fi
-  all=("${junk[@]}")
+  all=(${junk[@]+"${junk[@]}"})
   (( del_bins )) && all+=("${bins[@]}")
   if (( ${#all[@]} == 0 )); then
     ui_bar
