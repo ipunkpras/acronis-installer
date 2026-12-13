@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.1.0-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -25,7 +25,8 @@ built for the Datacomm Cloud Business backup portal
 | | Feature | What it does |
 |---|---|---|
 | 🧭 | **Interactive menu** | Arrow-key menu + one-letter shortcuts, Clack-style prompts — no flags to memorize |
-| 🔄 | **Dynamic installer picker** | Fetches live version & installer lists straight from the Datacomm BaaS portal |
+| 🔄 | **Dynamic installer picker** | Reuses an installer already on the machine, or fetches live version & installer lists from the Datacomm BaaS portal |
+| ♻️ | **Reinstall** | Remove + install again while keeping config, logs & portal registration |
 | 🔎 | **Smart filter** | Keyword-filter the installer list (e.g. `cyber`, `linux`) before downloading |
 | 📊 | **Validated downloads** | Real progress bar, exit-code + size check, atomic `.tmp → move` |
 | ⚙️ | **Robust install** | Live output, 30 s heartbeat, real exit code — no fake “completed” |
@@ -38,7 +39,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.0.0
+┌   ACRONIS AGENT TOOLS   v3.1.0
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -48,7 +49,8 @@ built for the Datacomm Cloud Business backup portal
 │
 ◆  What do you want to do?
 │  ● i Install agent          guided multi-portal install
-│  ○ u Uninstall agent        remove agent, two-step confirm
+│  ○ u Uninstall agent        remove agent completely (yes/no)
+│  ○ e Reinstall agent        keep config & registration, install again
 │  ○ s Check services         service status + health verdict
 │  ○ v Check components       inventory installed components
 │  ○ a acropsh health check   official Acronis health check
@@ -72,24 +74,31 @@ Old fonts / serial consoles: `ACRONIS_ASCII=1` switches to plain ASCII symbols. 
 Every option is reached with the arrow keys + Enter, or directly with its shortcut letter.
 
 ### Install agent `(i)`
-1. Pick the **portal** (Datacomm preset, or a custom download-base URL + optional `-C` registration server).
-2. The version list is fetched live from the portal — pick one (newest first, marked *latest*).
-3. Installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to a keyword filter + list on unsupported arch.
-4. Enter your **Registration Token** — input is masked (`•••`), and the token goes into a mode-600 options-file (never visible in `ps`, shredded after install or on Ctrl-C).
-5. Pick an optional component (standard agent is the default), and whether to enable the installer debug log.
-6. The installer is downloaded (validated, progress bar) and installed with live output + a heartbeat every 30 s.
-7. After install it verifies `acronis_mms` is active, then offers to delete the downloaded installer.
+1. **Installer source** — the tool looks for an agent installer already on the machine (`*AgentFor*Linux*.bin` in `~/acronis-installer/`, the folder you started the script from, and `/tmp`; newest first). If one is found you choose: **use the local file** (no portal, no download) or **Download from portal**. If none is found it goes straight to the download.
+2. *Download only:* pick the **portal** (Datacomm preset, or a custom download-base URL + optional `-C` registration server).
+3. *Download only:* the version list is fetched live — pick one (newest first, marked *latest*).
+4. *Download only:* installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to a keyword filter + list on unsupported arch. Then it is downloaded (validated, progress bar).
+5. Enter your **Registration Token** — input is masked (`•••`), and the token goes into a mode-600 options-file (never visible in `ps`, shredded after install or on Ctrl-C).
+6. Pick an optional component (standard agent is the default), and whether to enable the installer debug log.
+7. Install with live output + a heartbeat every 30 s, verify `acronis_mms` is active, then offer to delete the installer file.
+
+A local file whose name does not match this machine's architecture triggers a warning and a "Use it anyway?" question.
 
 > 📄 Install log + downloaded installer: `~/acronis-installer/` (per user)
 > ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C.
 
 ### Uninstall agent `(u)`
-Shows the service summary, then a **two-step confirmation** (Yes, then type `UNINSTALL`).
-Then asks **“Keep config, logs & registration for a reinstall?”**:
-- Yes → uninstalls with `--no-purge` — `/opt/acronis` config, logs and portal registration are kept, so a reinstall needs no new token
-- No (default) → full purge
+Shows the service summary, then **one Yes/No confirmation**. Yes = **full removal**: agent, config, logs and registration.
+Runs Acronis’ own uninstaller (`-a`), checks its exit code, then verifies `acronis_mms` is really stopped (warns if a reboot may be needed).
+Want to keep config & registration? Use **Reinstall agent** instead.
 
-Runs Acronis’ own uninstaller, checks its exit code, then verifies `acronis_mms` is really stopped (warns if a reboot may be needed).
+### Reinstall agent `(e)`
+For a broken or outdated agent that should stay registered in the portal. One **Yes/No** confirmation, then:
+1. The new installer is prepared **first** — same "Installer source" step as Install (local file or download), component and debug choice. The registration token is **optional** (Enter = keep the existing registration).
+2. Only then the agent is removed with `--no-purge` — `/opt/acronis` config, logs and portal registration stay on disk.
+3. The agent is installed again.
+
+Cancelling (Esc) before step 2 leaves the current agent untouched. If the new install fails after the removal, the tool says so — config & registration are still on disk, run Install agent again once the cause is fixed.
 
 ### Check services `(s)`
 Active/inactive status for `aakore`, `acronis_mms`, `acronis_schedule`, `acronis_kmod_service` + a health verdict.
@@ -150,14 +159,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.0.0/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.0/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.0.0"
+# readonly VERSION="3.1.0"
 ```
 
 ### From a clone
@@ -172,7 +181,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.0.0/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.0/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -198,7 +207,7 @@ ACRONIS_MODE=manual sudo -E ./installer-acronis.sh
 - Token still goes into a mode-600 options-file (never visible in `ps`)
 - The installer then runs **without `-a`**, so Acronis' wizard appears: tick components with `Space`, descriptions with `F12`, navigate with `Tab`
 
-Already have the `.bin` downloaded? Run its wizard directly, skipping the guided flow:
+Already have the `.bin` downloaded? The guided flow offers it in the "Installer source" step, or run its wizard directly, skipping the guided flow:
 
 ```bash
 ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x86_64.bin sudo -E ./installer-acronis.sh
@@ -209,7 +218,7 @@ ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x
 ```bash
 ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
   [ACRONIS_PORTAL=1] [ACRONIS_VERSION=latest] [ACRONIS_COMPONENT=] \
-  [ACRONIS_DEBUG=1] [ACRONIS_KEEP_BIN=1] \
+  [ACRONIS_DEBUG=1] [ACRONIS_KEEP_BIN=1] [ACRONIS_BIN=/path/agent.bin] \
   sudo -E ./installer-acronis.sh
 ```
 
@@ -222,6 +231,7 @@ ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
 | `ACRONIS_COMPONENT` | e.g. `AgentForProxmox` | standard agent |
 | `ACRONIS_DEBUG` | `1` = installer `-d` verbose log | off |
 | `ACRONIS_KEEP_BIN` | `1` = keep the downloaded `.bin` | delete |
+| `ACRONIS_BIN` | Path to a local agent `.bin` — skips the portal download (never deleted afterwards) | download |
 | `ACRONIS_ASCII` | `1` = plain ASCII symbols (old fonts / serial consoles), any mode | off |
 | `NO_COLOR` | any value = no colours (also automatic when output is piped) | colours on |
 
@@ -258,6 +268,15 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.1.0</b> — Simpler uninstall, new Reinstall agent, local installer reuse</summary>
+
+* **Uninstall agent `(u)`** — one Yes/No confirmation, always a full removal. The second "type UNINSTALL" step and the keep-config question are gone.
+* **NEW Reinstall agent `(e)`** — one Yes/No confirmation; prepares the new installer first (local or download, token optional), then removes the agent with `--no-purge` (config, logs & registration kept) and installs again. Cancelling before the removal leaves the current agent untouched.
+* **Install agent `(i)`** — new first step *Installer source*: reuse an agent `.bin` already on the machine (`~/acronis-installer/`, current folder, `/tmp`) or download from the portal; with no local file it goes straight to the download. Architecture mismatch → warning + confirmation.
+* **cli mode** — `ACRONIS_BIN=/path/file.bin` uses a local installer and skips the download (the file is never deleted afterwards).
+
+</details>
 
 <details><summary><b>3.0.0</b> — UI redesign (Vite / Clack style) + review fixes</summary>
 

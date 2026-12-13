@@ -1,6 +1,18 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.0.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.1.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.1.0 — Uninstall agent: ONE Yes/No confirmation, always a full purge
+#   (two-step "type UNINSTALL" + keep-config question removed).
+#   NEW Reinstall agent (menu e): Yes/No, then the new installer is
+#   prepared first (local or download, token optional), then uninstall
+#   --no-purge (config, logs & registration kept) and install again —
+#   cancelling before the removal leaves the current agent untouched.
+#   Install agent: new first step "Installer source" — reuse an agent .bin
+#   already on the machine (~/acronis-installer, current dir, /tmp; newest
+#   first, arch-checked) or download from the portal; no local file =
+#   straight to download. cli: ACRONIS_BIN=/path/file.bin skips download
+#   (a local ACRONIS_BIN is never deleted). Install split into
+#   install_prepare + install_run; steps auto-numbered.
 # 3.0.0 — UI REDESIGN in the style of modern CLI tools (Vite / Astro /
 #   Clack prompts): ┌ │ └ guide rail, ◆ active / ◇ answered prompt states,
 #   arrow-key select menus (↑↓ j/k Home/End PgUp/PgDn, shortcut letters,
@@ -533,11 +545,16 @@ audit() {
 }
 
 # 2.4.0 / 3.0.0: numbered step label for the guided install flow
-STEP_TOTAL=8
+# 3.1.0: auto-numbered (the flow length depends on local vs download);
+# total shown once known (STEP_TOTAL > 0)
+STEP_N=0; STEP_TOTAL=0
 step() {
+  local t=''
+  STEP_N=$(( STEP_N + 1 ))
+  (( STEP_TOTAL > 0 )) && t="/$STEP_TOTAL"
   ui_bar
-  printf '%s%s%s  %s%s%s  %sstep %d/%d%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$2" "$RESET" \
-    "$DIM" "$(( $1 + 1 ))" "$STEP_TOTAL" "$RESET"
+  printf '%s%s%s  %s%s%s  %sstep %d%s%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$1" "$RESET" \
+    "$DIM" "$STEP_N" "$t" "$RESET"
 }
 
 # 2.5.1: per-user output directory — all tool outputs land in the
@@ -629,7 +646,8 @@ status_portal() {
 # its letter (the old numbered menu could not reach [10] with read -n1).
 MENU_ITEMS=(
   "i|Install agent|guided multi-portal install"
-  "u|Uninstall agent|remove agent, two-step confirm"
+  "u|Uninstall agent|remove agent completely (yes/no)"
+  "e|Reinstall agent|keep config & registration, install again"
   "s|Check services|service status + health verdict"
   "v|Check components|inventory installed components"
   "a|acropsh health check|official Acronis health check"
@@ -663,6 +681,7 @@ show_main_menu() {
   case "$key" in
     i) audit "MENU: install_agent start";  install_agent  && audit "ACTION install_agent: OK"   || { audit "ACTION install_agent: FAILED"; };;
     u) audit "MENU: uninstall_agent start"; uninstall_agent && audit "ACTION uninstall_agent: OK" || { audit "ACTION uninstall_agent: FAILED"; };;
+    e) audit "MENU: reinstall_agent start"; reinstall_agent && audit "ACTION reinstall_agent: OK" || { audit "ACTION reinstall_agent: FAILED"; };;
     s) audit "MENU: check_services"; check_services;;
     v) audit "MENU: check components"; check_components;;
     a) audit "MENU: acropsh start"; run_acropsh && audit "ACTION acropsh: OK" || { audit "ACTION acropsh: FAILED"; };;
@@ -740,181 +759,254 @@ download() {
 }
 
 ###############  INSTALL AGENT  ################
-install_agent() {
-  local LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
-  { echo "[$(date '+%F %T')] install started on $(hostname)" >> "/var/log/acronis-install-$(hostname)-$(date +%F).log"; } 2>/dev/null || true
-  # 3.0.0: log_msg writes the LOG only — the screen gets clack lines instead
-  # of raw "[date] ..." text duplicated next to every message
-  log_msg() { echo -e "[$(date '+%F %T')] $*" >> "$LOG"; }
-  log_msg "=== Acronis Agent Installation Started (mode $MODE) ==="
-  info "Install log: ${DIM}$LOG${RESET}"
+# 3.1.0: install is split into two phases that share the I_* globals:
+#   install_prepare — installer source (local file or portal download),
+#                     token, component, debug flag
+#   install_run     — execute the .bin, verify, clean up
+# Reinstall runs prepare BEFORE removing the old agent, so a cancel or a
+# failed download never leaves the host without an agent.
+I_LOG='' I_BIN='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
+REINSTALL=0
+UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 
-  # 0. portal selection (2.8.0; 2.9.0 cli mode: ACRONIS_PORTAL / ACRONIS_RAIN)
-  local DL RAIN=""
-  step 0 "Portal"
-  if [[ $MODE == cli ]]; then
-    local p_in=${ACRONIS_PORTAL:-1}
-    if [[ $p_in =~ ^[0-9]+$ ]] && (( p_in >= 1 && p_in <= ${#PORTALS[@]} )); then
-      IFS='|' read -r _ DL RAIN <<< "${PORTALS[$((p_in-1))]}"
-    elif [[ $p_in == *"://"* ]]; then
-      DL=${p_in%/}
-      RAIN=${ACRONIS_RAIN:-}; RAIN=${RAIN%/}   # 3.0.0: was unbound under set -u
-    else
-      error "ACRONIS_PORTAL must be a preset number (1) or a full URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
-    fi
-    info "Portal: $DL${RAIN:+ (reg: $RAIN)}"
-  else
-    local -a popts=()
-    local p p_sel
-    for p in "${PORTALS[@]}"; do popts+=("|${p%%|*}|preset"); done
-    popts+=("|Custom portal|enter your own download base URL")
-    ui_select p_sel "Which portal?" 0 "${popts[@]}" || { warn "Install cancelled"; pause; return 1; }
-    if (( p_sel < ${#PORTALS[@]} )); then
-      IFS='|' read -r _ DL RAIN <<< "${PORTALS[$p_sel]}"
-    else
-      while :; do
-        ui_text DL "Download base URL" "" 1 "e.g. https://portal.example.com/download/u/baas/4.0" \
-          || { warn "Install cancelled"; pause; return 1; }
-        [[ $DL == http*://* ]] && break
-        warn "URL must start with http:// or https://"
-      done
-      ui_text RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" || RAIN=""
-      RAIN=${RAIN%/}
-    fi
-  fi
-  DL=${DL%/}
-  log_msg "Portal: $DL${RAIN:+ (reg: $RAIN)}"
-  audit "portal[$MODE]: $DL reg=${RAIN:-bin-default}"
+log_msg() { [[ -n $I_LOG ]] && echo -e "[$(date '+%F %T')] $*" >> "$I_LOG"; return 0; }
 
-  # 1. choose version
-  step 1 "Version"
-  local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
-  run_bg "Fetching versions from $DL" fetch_page_to "$DL/" "$tmpf" \
-    || { error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; pause; return 1; }
-  page=$(<"$tmpf")
-  local -a vers=()
-  mapfile -t vers < <(grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/)' <<<"$page" | sort -uVr)
-  [[ ${#vers[@]} -eq 0 ]] && { error "No version found on $DL"; pause; return 1; }
-
-  local DL_VERSION
-  if [[ $MODE == cli ]]; then
-    local want=${ACRONIS_VERSION:-latest} v
-    if [[ $want == latest ]]; then
-      DL_VERSION=${vers[0]}
-    else
-      DL_VERSION=""
-      for v in "${vers[@]}"; do [[ $v == "$want" ]] && DL_VERSION=$v; done
-      [[ -z $DL_VERSION ]] && { error "Version $want not found on portal (available: ${vers[*]})"; log_msg "ERROR: version not found"; return 1; }
-    fi
-    info "Version: $DL_VERSION"
-  else
-    local -a vopts=()
-    local i num
-    for i in "${!vers[@]}"; do
-      if (( i == 0 )); then vopts+=("|${vers[$i]}|latest"); else vopts+=("|${vers[$i]}|"); fi
-    done
-    ui_select num "Which agent version?" 0 "${vopts[@]}" || { warn "Install cancelled"; pause; return 1; }
-    DL_VERSION=${vers[$num]}
-  fi
-  log_msg "Version: $DL_VERSION"
-
-  # 2. scan installer list
-  step 2 "Installer files"
-  local BASE_URL="$DL/$DL_VERSION"
-  run_bg "Scanning installers" fetch_page_to "$BASE_URL/" "$tmpf" \
-    || { error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; pause; return 1; }
-  page=$(<"$tmpf")
-  local -a installers=()
-  mapfile -t installers < <(grep -oP 'href="\K[^\"]+\.(bin|exe|dmg|spk)(?=\")' <<<"$page" | sort -uV)
-  [[ ${#installers[@]} -eq 0 ]] && { error "No installer found"; pause; return 1; }
-
-  # 3. auto-select installer by OS architecture (2.4.3)
-  step 3 "Architecture match"
-  local arch; arch=$(uname -m)
-  local match="" sel
-  local -a matches=() iopts=()
-  case "$arch" in
-    x86_64|amd64)  mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_x86_64\.bin$' || true) ;;
-    i[3-6]86|x86)  mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_x86\.bin$'    || true) ;;
-    aarch64|arm64) mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_arm64?\.bin$' || true) ;;
+# grep -E pattern of the Linux installer that matches this CPU (2.4.3)
+arch_pattern() {
+  case "$(uname -m)" in
+    x86_64|amd64)  echo 'ForLinux_x86_64\.bin$' ;;
+    i[3-6]86|x86)  echo 'ForLinux_x86\.bin$' ;;
+    aarch64|arm64) echo 'ForLinux_arm64?\.bin$' ;;
+    *)             echo '' ;;
   esac
+}
 
-  if [[ ${#matches[@]} -eq 1 ]]; then
-    match=${matches[0]}
-    success "Auto-selected for $(uname -s) $arch: $match"
-  elif [[ ${#matches[@]} -gt 1 ]]; then
-    if [[ $MODE == cli ]]; then
-      match=${matches[0]}
-      warn "Multiple installers for $arch — cli mode takes the first: $match"
+# 3.1.0: agent installers already on this machine — ~/acronis-installer,
+# $TMP_DIR, the directory the script was started from and /tmp.
+# Newest first, de-duplicated; tiny/partial files (< 1 MB) are ignored.
+find_local_installers() {
+  local d
+  for d in "$OUT_DIR" "${TMP_DIR:-}" "$PWD" /tmp; do
+    [[ -n $d && -d $d ]] || continue
+    find "$d" -maxdepth 1 -type f -iname '*AgentFor*Linux*.bin' -size +1M -printf '%T@ %p\n' 2>/dev/null
+  done | sort -rn | cut -d' ' -f2- | xargs -r -d '\n' readlink -f | awk '!seen[$0]++'
+}
+
+install_prepare() {
+  I_LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
+  I_BIN='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
+  I_TMP=${TMP_DIR:-$OUT_DIR}
+  mkdir -p "$I_TMP"
+  STEP_N=0; STEP_TOTAL=0
+  { echo "[$(date '+%F %T')] install started on $(hostname)" >> "/var/log/acronis-install-$(hostname)-$(date +%F).log"; } 2>/dev/null || true
+  log_msg "=== Acronis Agent $( (( REINSTALL )) && echo Reinstall || echo Installation ) Started (mode $MODE) ==="
+  info "Install log: ${DIM}$I_LOG${RESET}"
+
+  local f sel pat
+  local -a locals=()
+
+  # 1. installer source (3.1.0): local file or portal download
+  step "Installer source"
+  if [[ $MODE == cli ]]; then
+    if [[ -n ${ACRONIS_BIN:-} ]]; then
+      [[ -f $ACRONIS_BIN ]] || { error "ACRONIS_BIN not found: $ACRONIS_BIN"; log_msg "ERROR: ACRONIS_BIN missing"; return 1; }
+      I_BIN=$(readlink -f "$ACRONIS_BIN")
+      info "Local installer (ACRONIS_BIN): $I_BIN"
     else
-      for i in "${matches[@]}"; do iopts+=("|$i|"); done
-      ui_select sel "Several installers match $arch — pick one" 0 "${iopts[@]}" || { warn "Install cancelled"; pause; return 1; }
-      match=${matches[$sel]}
+      info "Download from the portal ${DIM}(ACRONIS_BIN=/path/file.bin uses a local installer)${RESET}"
     fi
   else
+    mapfile -t locals < <(find_local_installers)
+    if (( ${#locals[@]} > 0 )); then
+      local -a sopts=()
+      for f in "${locals[@]}"; do
+        sopts+=("|$(basename "$f")|$(_ui_human "$(stat -c%s "$f")") ${S_DOT} $(date -r "$f" '+%d %b %Y %H:%M') ${S_DOT} $(dirname "$f")")
+      done
+      sopts+=("|Download from portal|choose portal + version, fetch a fresh installer")
+      ui_select sel "Found ${#locals[@]} installer(s) on this machine — use one?" 0 "${sopts[@]}" \
+        || { warn "Install cancelled"; return 1; }
+      (( sel < ${#locals[@]} )) && I_BIN=${locals[$sel]}
+    else
+      ui_line "${DIM}no installer found in $OUT_DIR, $PWD or /tmp — downloading from the portal${RESET}"
+    fi
+  fi
+
+  if [[ -n $I_BIN ]]; then
+    # ---- local installer: no portal, no download ----------------------
+    I_FROM_LOCAL=1
+    STEP_TOTAL=5   # source, token, components, install, cleanup
+    pat=$(arch_pattern)
+    if [[ -n $pat ]] && ! basename "$I_BIN" | grep -qiE "$pat"; then
+      warn "$(basename "$I_BIN") does not look like the installer for $(uname -m)"
+      if [[ $MODE != cli ]]; then
+        local anyway
+        ui_confirm anyway "Use it anyway?" n
+        [[ $anyway == y ]] || { warn "Install cancelled"; return 1; }
+      fi
+    fi
+    chmod +x "$I_BIN" 2>/dev/null
+    [[ -x $I_BIN ]] || { error "$I_BIN is not executable"; return 1; }
+    success "Using local installer: $(basename "$I_BIN") ${DIM}($(_ui_human "$(stat -c%s "$I_BIN")"))${RESET}"
+    log_msg "Installer: local $I_BIN"
+    audit "install: local installer $I_BIN"
+  else
+    # ---- download from portal ------------------------------------------
+    STEP_TOTAL=9   # source, portal, version, files, arch, token, components, install, cleanup
+    local DL
+    step "Portal"
     if [[ $MODE == cli ]]; then
-      error "No installer for arch '$arch' on this portal — cannot continue headless"
-      log_msg "ERROR: no installer for arch $arch (cli)"
+      local p_in=${ACRONIS_PORTAL:-1}
+      if [[ $p_in =~ ^[0-9]+$ ]] && (( p_in >= 1 && p_in <= ${#PORTALS[@]} )); then
+        IFS='|' read -r _ DL I_RAIN <<< "${PORTALS[$((p_in-1))]}"
+      elif [[ $p_in == *"://"* ]]; then
+        DL=${p_in%/}
+        I_RAIN=${ACRONIS_RAIN:-}; I_RAIN=${I_RAIN%/}   # 3.0.0: was unbound under set -u
+      else
+        error "ACRONIS_PORTAL must be a preset number (1) or a full URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
+      fi
+      info "Portal: $DL${I_RAIN:+ (reg: $I_RAIN)}"
+    else
+      local -a popts=()
+      local p
+      for p in "${PORTALS[@]}"; do popts+=("|${p%%|*}|preset"); done
+      popts+=("|Custom portal|enter your own download base URL")
+      ui_select sel "Which portal?" 0 "${popts[@]}" || { warn "Install cancelled"; return 1; }
+      if (( sel < ${#PORTALS[@]} )); then
+        IFS='|' read -r _ DL I_RAIN <<< "${PORTALS[$sel]}"
+      else
+        while :; do
+          ui_text DL "Download base URL" "" 1 "e.g. https://portal.example.com/download/u/baas/4.0" \
+            || { warn "Install cancelled"; return 1; }
+          [[ $DL == http*://* ]] && break
+          warn "URL must start with http:// or https://"
+        done
+        ui_text I_RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" || I_RAIN=""
+        I_RAIN=${I_RAIN%/}
+      fi
+    fi
+    DL=${DL%/}
+    log_msg "Portal: $DL${I_RAIN:+ (reg: $I_RAIN)}"
+    audit "portal[$MODE]: $DL reg=${I_RAIN:-bin-default}"
+
+    # version
+    step "Version"
+    local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
+    run_bg "Fetching versions from $DL" fetch_page_to "$DL/" "$tmpf" \
+      || { error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
+    page=$(<"$tmpf")
+    local -a vers=()
+    mapfile -t vers < <(grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/)' <<<"$page" | sort -uVr)
+    [[ ${#vers[@]} -eq 0 ]] && { error "No version found on $DL"; return 1; }
+
+    local DL_VERSION i
+    if [[ $MODE == cli ]]; then
+      local want=${ACRONIS_VERSION:-latest} v
+      if [[ $want == latest ]]; then
+        DL_VERSION=${vers[0]}
+      else
+        DL_VERSION=""
+        for v in "${vers[@]}"; do [[ $v == "$want" ]] && DL_VERSION=$v; done
+        [[ -z $DL_VERSION ]] && { error "Version $want not found on portal (available: ${vers[*]})"; log_msg "ERROR: version not found"; return 1; }
+      fi
+      info "Version: $DL_VERSION"
+    else
+      local -a vopts=()
+      for i in "${!vers[@]}"; do
+        if (( i == 0 )); then vopts+=("|${vers[$i]}|latest"); else vopts+=("|${vers[$i]}|"); fi
+      done
+      ui_select sel "Which agent version?" 0 "${vopts[@]}" || { warn "Install cancelled"; return 1; }
+      DL_VERSION=${vers[$sel]}
+    fi
+    log_msg "Version: $DL_VERSION"
+
+    # installer list
+    step "Installer files"
+    local BASE_URL="$DL/$DL_VERSION"
+    run_bg "Scanning installers" fetch_page_to "$BASE_URL/" "$tmpf" \
+      || { error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
+    page=$(<"$tmpf")
+    local -a installers=()
+    mapfile -t installers < <(grep -oP 'href="\K[^\"]+\.(bin|exe|dmg|spk)(?=\")' <<<"$page" | sort -uV)
+    [[ ${#installers[@]} -eq 0 ]] && { error "No installer found"; return 1; }
+
+    # architecture auto-select (2.4.3)
+    step "Architecture match"
+    local arch match=""; arch=$(uname -m)
+    local -a matches=() iopts=()
+    pat=$(arch_pattern)
+    [[ -n $pat ]] && mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE "$pat" || true)
+
+    if [[ ${#matches[@]} -eq 1 ]]; then
+      match=${matches[0]}
+      success "Auto-selected for $(uname -s) $arch: $match"
+    elif [[ ${#matches[@]} -gt 1 ]]; then
+      if [[ $MODE == cli ]]; then
+        match=${matches[0]}
+        warn "Multiple installers for $arch — cli mode takes the first: $match"
+      else
+        for i in "${matches[@]}"; do iopts+=("|$i|"); done
+        ui_select sel "Several installers match $arch — pick one" 0 "${iopts[@]}" || { warn "Install cancelled"; return 1; }
+        match=${matches[$sel]}
+      fi
+    else
+      if [[ $MODE == cli ]]; then
+        error "No installer for arch '$arch' on this portal — cannot continue headless"
+        log_msg "ERROR: no installer for arch $arch (cli)"
+        return 1
+      fi
+      warn "No automatic match for arch '$arch' — manual selection (${#installers[@]} files)"
+      local keyword
+      local -a filtered=("${installers[@]}")
+      ui_text keyword "Filter keyword" "" 0 "Enter = show all" || keyword=""
+      if [[ -n $keyword ]]; then
+        mapfile -t filtered < <(printf '%s\n' "${installers[@]}" | grep -iF -- "$keyword" || true)
+        [[ ${#filtered[@]} -eq 0 ]] && { warn "Nothing matches '$keyword' — showing all"; filtered=("${installers[@]}"); }
+      fi
+      for i in "${filtered[@]}"; do iopts+=("|$i|"); done
+      ui_select sel "Which installer?" 0 "${iopts[@]}" || { warn "Install cancelled"; return 1; }
+      match=${filtered[$sel]}
+    fi
+    log_msg "Installer: $match"
+
+    [[ $DL != https://${PORTAL_HOST}* ]] && \
+      info "Make sure the token was issued by THIS portal's console — tokens do not transfer between portals."
+
+    # download (validated)
+    I_BIN=$I_TMP/$match
+    log_msg "Downloading $BASE_URL/$match -> $I_BIN"
+    if download "$BASE_URL/$match" "$I_BIN" "Downloading $match"; then
+      log_msg "Download completed ($(stat -c%s "$I_BIN") bytes)"
+    else
+      error "Download failed (network / 404 / size mismatch)"
+      log_msg "Download failed"
       return 1
     fi
-    warn "No automatic match for arch '$arch' — manual selection (${#installers[@]} files)"
-    local keyword
-    local -a filtered=("${installers[@]}")
-    ui_text keyword "Filter keyword" "" 0 "Enter = show all" || keyword=""
-    if [[ -n $keyword ]]; then
-      mapfile -t filtered < <(printf '%s\n' "${installers[@]}" | grep -iF -- "$keyword" || true)
-      [[ ${#filtered[@]} -eq 0 ]] && { warn "Nothing matches '$keyword' — showing all"; filtered=("${installers[@]}"); }
-    fi
-    for i in "${filtered[@]}"; do iopts+=("|$i|"); done
-    ui_select sel "Which installer?" 0 "${iopts[@]}" || { warn "Install cancelled"; pause; return 1; }
-    match=${filtered[$sel]}
   fi
-  log_msg "Installer: $match"
-  local INSTALLER=$match
 
-  # 4. token (2.9.0 cli: ACRONIS_TOKEN)
-  step 4 "Registration token"
-  local TOKEN
-  [[ $DL != https://${PORTAL_HOST}* ]] && \
-    info "Make sure the token was issued by THIS portal's console — tokens do not transfer between portals."
+  # token (2.9.0 cli: ACRONIS_TOKEN). 3.1.0: optional on reinstall — the
+  # kept config still holds the machine's registration.
+  step "Registration token"
   if [[ $MODE == cli ]]; then
-    TOKEN=${ACRONIS_TOKEN:-}   # 3.0.0: was unbound under set -u
-    [[ -z $TOKEN ]] && { error "ACRONIS_TOKEN required in cli mode"; log_msg "ERROR: no token"; return 1; }
+    I_TOKEN=${ACRONIS_TOKEN:-}
+    [[ -z $I_TOKEN ]] && { error "ACRONIS_TOKEN required in cli mode"; log_msg "ERROR: no token"; return 1; }
     info "Token: from ACRONIS_TOKEN (hidden)"
+  elif (( REINSTALL )); then
+    ui_password I_TOKEN "Registration token (optional)" 0 "Enter = keep the existing registration ${S_DOT} input hidden" \
+      || { warn "Reinstall cancelled"; return 1; }
   else
-    # 3.0.0: masked input — the token was echoed on screen before
-    ui_password TOKEN "Registration token" 1 "input hidden ${S_DOT} paste and press Enter" \
-      || { warn "Install cancelled"; pause; return 1; }
+    ui_password I_TOKEN "Registration token" 1 "input hidden ${S_DOT} paste and press Enter" \
+      || { warn "Install cancelled"; return 1; }
   fi
-  log_msg "Token accepted (hidden)"
+  log_msg "Token: $([[ -n $I_TOKEN ]] && echo 'provided (hidden)' || echo 'none - keep existing registration')"
 
-  # paths
-  local TMP BIN URL
-  TMP=${TMP_DIR:-$OUT_DIR}
-  mkdir -p "$TMP"
-  BIN=$TMP/$INSTALLER
-  URL="$BASE_URL/$INSTALLER"
-
-  # download (validated)
-  log_msg "Downloading $URL -> $BIN"
-  if download "$URL" "$BIN" "Downloading $INSTALLER"; then
-    log_msg "Download completed ($(stat -c%s "$BIN") bytes)"
-  else
-    error "Download failed (network / 404 / size mismatch)"
-    log_msg "Download failed"
-    pause
-    return 1
-  fi
-
-  # 5. component selection (P2, v2.6.0) — from the .bin itself
-  #    manual mode skips it: the installer wizard shows its own checklist
-  step 5 "Components"
+  # components (P2, v2.6.0) — from the .bin itself; manual mode: wizard does it
+  step "Components"
   local -a comps=()
-  local comp_arg="" c
+  local c
   if [[ $MODE == manual ]]; then
     ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
   else
-    mapfile -t comps < <("$BIN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+    mapfile -t comps < <("$I_BIN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
   fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
@@ -922,7 +1014,7 @@ install_agent() {
         local cfound=""
         for c in "${comps[@]}"; do [[ $c == "$ACRONIS_COMPONENT" ]] && cfound=$c; done
         [[ -z $cfound ]] && { error "ACRONIS_COMPONENT '$ACRONIS_COMPONENT' not in installer (available: ${comps[*]})"; log_msg "ERROR: bad component"; return 1; }
-        comp_arg="--id=$cfound"
+        I_COMP_ARG="--id=$cfound"
         info "Component: $cfound"
       else
         info "Component: standard agent"
@@ -930,63 +1022,68 @@ install_agent() {
     else
       local -a copts=("|Standard agent|BackupAndRecovery ${S_DOT} recommended")
       for c in "${comps[@]}"; do copts+=("|$c|"); done
-      ui_select sel "Which component?" 0 "${copts[@]}" || { warn "Install cancelled"; pause; return 1; }
-      (( sel > 0 )) && comp_arg="--id=${comps[$((sel-1))]}"
+      ui_select sel "Which component?" 0 "${copts[@]}" || { warn "Install cancelled"; return 1; }
+      (( sel > 0 )) && I_COMP_ARG="--id=${comps[$((sel-1))]}"
     fi
-    log_msg "Component: ${comp_arg:-standard}"
+    log_msg "Component: ${I_COMP_ARG:-standard}"
   elif [[ $MODE != manual ]]; then
     ui_line "${DIM}components-list unavailable — standard agent install${RESET}"
   fi
 
   # P3: optional verbose debug log (cli: ACRONIS_DEBUG=1)
-  local dbg dbg_arg=""
+  local dbg
   if [[ $MODE == cli ]]; then
-    [[ ${ACRONIS_DEBUG:-0} == 1 ]] && { dbg_arg="-d"; info "Installer debug log: on"; }
+    [[ ${ACRONIS_DEBUG:-0} == 1 ]] && { I_DBG_ARG="-d"; info "Installer debug log: on"; }
   else
     ui_confirm dbg "Enable installer verbose debug log?" n
-    [[ $dbg == y ]] && dbg_arg="-d"
+    [[ $dbg == y ]] && I_DBG_ARG="-d"
   fi
-  log_msg "Debug: ${dbg_arg:-off}"
+  log_msg "Debug: ${I_DBG_ARG:-off}"
+  return 0
+}
 
-  # 6. install — live output + heartbeat, real rc
-  step 6 "Install"
+install_run() {
+  step "Install"
   export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 
-  # P1 (v2.6.0): token goes into an options-file (mode 600) instead of the
-  # command line — invisible in `ps` during the long install. Shredded after.
-  # 3.0.0: umask restored right after (it leaked to the whole session and
-  # made every later report 600), file registered for the EXIT trap so a
-  # Ctrl-C mid-install no longer leaves the token on disk.
-  local OPTFILE="$TMP/.token-optfile" old_umask
-  old_umask=$(umask)
-  umask 077
-  { printf -- "--token=%s\n" "$TOKEN"
-    [[ -n $RAIN ]] && printf -- "--rain=%s\n" "$RAIN"
-  } > "$OPTFILE"
-  umask "$old_umask"
-  chmod 600 "$OPTFILE"
-  CLEANUP_FILES+=("$OPTFILE")
-  unset TOKEN
+  local -a args=()
+  [[ $MODE != manual ]] && args+=(-a)   # 2.9.1: manual = Acronis' own wizard
+
+  # P1 (v2.6.0): token in a mode-600 options-file, never on the command line
+  # (invisible in `ps`). Shredded after; registered for the EXIT trap so a
+  # Ctrl-C mid-install does not leave it on disk. umask restored at once.
+  local OPTFILE="$I_TMP/.token-optfile" old_umask
+  if [[ -n $I_TOKEN || -n $I_RAIN ]]; then
+    old_umask=$(umask)
+    umask 077
+    { [[ -n $I_TOKEN ]] && printf -- "--token=%s\n" "$I_TOKEN"
+      [[ -n $I_RAIN ]]  && printf -- "--rain=%s\n" "$I_RAIN"
+    } > "$OPTFILE"
+    umask "$old_umask"
+    chmod 600 "$OPTFILE"
+    CLEANUP_FILES+=("$OPTFILE")
+    args+=(--options-file="$OPTFILE")
+  fi
+  I_TOKEN=''
 
   # P3 (v2.6.0): installer temp files stay in our dir, not /var/tmp
-  local BIN_TMP="$TMP/installer-tmp"
+  local BIN_TMP="$I_TMP/installer-tmp"
   mkdir -p "$BIN_TMP"
+  args+=(--tmp-dir="$BIN_TMP")
+  [[ -n $I_COMP_ARG ]] && args+=("$I_COMP_ARG")
+  [[ -n $I_DBG_ARG ]]  && args+=("$I_DBG_ARG")
 
-  local AUTO=-a wait_rc
-  [[ $MODE == manual ]] && AUTO=""
-  # shellcheck disable=SC2086  # $AUTO/$comp_arg/$dbg_arg: empty = absent
+  local rc
   if [[ $MODE == manual ]]; then
-    # 2.9.2: manual mode needs a REAL terminal — the installer's TUI wizard
-    # renders degenerate through a pipe. Run it on the controlling tty.
+    # 2.9.2: the installer's TUI wizard needs a REAL terminal (no pipe)
     info "Starting the Acronis setup wizard ..."
-    "$BIN" $AUTO --options-file="$OPTFILE" --tmp-dir="$BIN_TMP" $comp_arg $dbg_arg
-    wait_rc=$?
+    "$I_BIN" "${args[@]}"
+    rc=$?
   else
     info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    "$BIN" $AUTO --options-file="$OPTFILE" --tmp-dir="$BIN_TMP" $comp_arg $dbg_arg > >(tee -a "$LOG" | ui_pipe) 2>&1 &
+    "$I_BIN" "${args[@]}" > >(tee -a "$I_LOG" | ui_pipe) 2>&1 &
     local pid=$! t0=$SECONDS last=$SECONDS el
-    # 3.0.0: poll every 1s (was sleep 30 → result came up to 30s late),
-    # heartbeat line still every 30s
+    # poll every 1s, heartbeat line every 30s
     while kill -0 "$pid" 2>/dev/null; do
       sleep 1
       if (( SECONDS - last >= 30 )) && kill -0 "$pid" 2>/dev/null; then
@@ -995,13 +1092,13 @@ install_agent() {
       fi
     done
     wait "$pid"
-    wait_rc=$?
+    rc=$?
     sleep 0.3   # let the output pipe drain before the verdict
   fi
-  local rc=$wait_rc
 
-  # token file no longer needed — shred it
-  if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
+  if [[ -f $OPTFILE ]]; then
+    if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
+  fi
 
   if [[ $rc -eq 0 ]]; then
     success "Installation completed (exit 0)"
@@ -1016,49 +1113,62 @@ install_agent() {
     fi
   else
     error "Installation failed (exit $rc)"
-    ui_line "${DIM}log: $LOG${RESET}"
+    ui_line "${DIM}log: $I_LOG${RESET}"
     log_msg "Installation failed (exit $rc)"
-    pause
     return "$rc"
   fi
 
-  # 7. optional delete (cli: ACRONIS_KEEP_BIN=1 keeps, default deletes)
-  step 7 "Cleanup"
+  # cleanup: delete only THIS installer + its tmp dir, never the folder
+  # (it holds the install log + audit.log). cli: a downloaded .bin is
+  # deleted unless ACRONIS_KEEP_BIN=1; a local ACRONIS_BIN is always kept.
+  step "Cleanup"
   local del=n
-  # 2.9.3: delete only the .bin + its tmp dir — NOT the whole folder (it
-  # holds the install LOG + audit.log). 3.0.0: only THIS installer, not
-  # every CyberProtect*.bin someone kept on purpose.
   if [[ $MODE == cli ]]; then
-    [[ ${ACRONIS_KEEP_BIN:-0} == 1 ]] || del=y
+    (( I_FROM_LOCAL )) || [[ ${ACRONIS_KEEP_BIN:-0} == 1 ]] || del=y
   else
-    ui_confirm del "Delete the downloaded installer?" n
+    ui_confirm del "Delete the installer file $(basename "$I_BIN")?" n
   fi
+  rm -rf "$BIN_TMP"
   if [[ $del == y ]]; then
-    rm -f "$BIN"; rm -rf "$BIN_TMP"
+    rm -f "$I_BIN"
     success "Installer deleted"
     log_msg "Installer deleted"
   else
-    info "Installer kept: ${DIM}$BIN${RESET}"
-    log_msg "Installer kept at $BIN"
+    info "Installer kept: ${DIM}$I_BIN${RESET}"
+    log_msg "Installer kept at $I_BIN"
   fi
-
   log_msg "=== Installation Finished ==="
-  if [[ $MODE == gui ]]; then pause; else ui_outro "${GREEN}Done.${RESET} ${DIM}log: $LOG${RESET}"; fi
   return 0
 }
 
+install_agent() {
+  local rc
+  if install_prepare; then
+    install_run; rc=$?
+  else
+    rc=1
+  fi
+  if [[ $MODE == gui ]]; then
+    pause
+  elif (( rc == 0 )); then
+    ui_outro "${GREEN}Done.${RESET} ${DIM}log: $I_LOG${RESET}"
+  fi
+  return "$rc"
+}
+
 ##############  UNINSTALL  ####################
+# 3.1.0: one Yes/No confirmation, always a full purge (config, logs and
+# registration removed). Keeping them is now the job of Reinstall agent.
 uninstall_agent() {
-  local u=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
-  if [[ ! -x $u ]]; then
-    error "Uninstaller not found: $u"
+  if [[ ! -x $UNINSTALLER ]]; then
+    error "Uninstaller not found: $UNINSTALLER"
     warn "Is the agent installed? Check: dpkg -l | grep -i acronis"
     pause
     return 1
   fi
 
-  # 2.4.0: pre-uninstall service summary + TWO-STEP confirmation
-  warn "This will remove the Acronis Cyber Protect Agent from this machine."
+  warn "This removes the Acronis agent INCLUDING its config, logs and registration."
+  ui_line "${DIM}Want to keep them and install again? Use Reinstall agent (e) instead.${RESET}"
   svc_table \
     aakore "Acronis Agent Core" \
     acronis_mms "Managed Machine Service" \
@@ -1066,25 +1176,12 @@ uninstall_agent() {
     acronis_kmod_service "Kernel Module Service"
   kmod_note
 
-  local confirmed keep
-  ui_confirm confirmed "Continue with uninstall?" n
-  [[ $confirmed != y ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled at step 1"; pause; return 0; }
+  local ok
+  ui_confirm ok "Uninstall the agent?" n
+  [[ $ok != y ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled"; pause; return 0; }
 
-  warn "SECOND CONFIRMATION — this action is hard to reverse."
-  ui_text confirmed "Type UNINSTALL to proceed" "" 0 "anything else cancels" || confirmed=""
-  [[ $confirmed != "UNINSTALL" ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled at step 2"; pause; return 0; }
-
-  audit "uninstall: confirmed (both steps), starting"
-  ui_confirm keep "Keep config, logs & registration for a reinstall?" n
-  local purge_flags=("-a")
-  if [[ $keep == y ]]; then
-    purge_flags+=("--no-purge")
-    info "Uninstall WITHOUT purge — /opt/acronis config, logs & registration kept."
-  else
-    info "Full purge — config, logs & registration will be removed too."
-  fi
-  audit "uninstall: purge flags: ${purge_flags[*]}"
-  run_bg "Uninstalling agent" "$u" "${purge_flags[@]}"
+  audit "uninstall: confirmed, starting (full purge)"
+  run_bg "Uninstalling agent" "$UNINSTALLER" -a
   local rc=$?
   audit "uninstall: uninstaller exit code $rc"
   sleep 2
@@ -1093,6 +1190,64 @@ uninstall_agent() {
   else
     success "acronis_mms no longer active"
   fi
+  pause
+  return "$rc"
+}
+
+##############  REINSTALL  ####################
+# 3.1.0: remove the agent but KEEP config, logs & registration
+# (uninstall --no-purge), then install again. The new installer is prepared
+# (local file or download, options) BEFORE anything is removed.
+reinstall_agent() {
+  if [[ ! -x $UNINSTALLER ]]; then
+    error "Agent not installed — nothing to reinstall"
+    ui_line "${DIM}Use Install agent (i) for a fresh install.${RESET}"
+    pause
+    return 1
+  fi
+
+  info "Reinstall = remove the agent but KEEP config, logs & registration, then install again."
+  ui_line "${DIM}The machine stays registered — a new registration token is optional.${RESET}"
+  svc_table \
+    aakore "Acronis Agent Core" \
+    acronis_mms "Managed Machine Service" \
+    acronis_schedule "Schedule Service" \
+    acronis_kmod_service "Kernel Module Service"
+
+  local ok rc
+  ui_confirm ok "Reinstall the agent?" n
+  [[ $ok != y ]] && { info "Reinstall cancelled."; audit "reinstall: cancelled"; pause; return 0; }
+  audit "reinstall: confirmed"
+
+  REINSTALL=1
+  if ! install_prepare; then
+    REINSTALL=0; I_TOKEN=''
+    warn "Reinstall stopped — the current agent was not touched."
+    audit "reinstall: aborted before uninstall"
+    pause
+    return 1
+  fi
+  STEP_TOTAL=$(( STEP_TOTAL + 1 ))
+
+  step "Remove agent (keep config)"
+  run_bg "Uninstalling agent (--no-purge)" "$UNINSTALLER" -a --no-purge
+  rc=$?
+  audit "reinstall: uninstall --no-purge exit $rc"
+  log_msg "Uninstall --no-purge exit $rc"
+  if (( rc != 0 )); then
+    REINSTALL=0; I_TOKEN=''
+    error "Uninstall failed — reinstall aborted (check: systemctl status acronis_mms)"
+    pause
+    return "$rc"
+  fi
+
+  install_run; rc=$?
+  REINSTALL=0
+  if (( rc != 0 )); then
+    warn "The agent is NOT installed right now. Config & registration are still on disk —"
+    ui_line "run Install agent (i) again once the cause is fixed (log: $I_LOG)."
+  fi
+  audit "reinstall: finished, exit $rc"
   pause
   return "$rc"
 }
@@ -1586,15 +1741,19 @@ show_help() {
   clear
   ui_intro "HELP" "Acronis Agent Tools v$VERSION"
   ui_note "${YELLOW}i${RESET}${BOLD}  Install agent" \
-    "Guided, multi-portal. Pick the portal (Datacomm preset or a custom download" \
-    "base URL + optional -C registration server), the version and the installer" \
-    "(auto-matched to the CPU architecture), enter the token (kept in a mode-600" \
-    "options-file, never visible in ps), pick an optional component, then install" \
-    "with live output. Modes via ACRONIS_MODE: gui (default), manual (Acronis' own" \
-    "wizard), cli (headless, ACRONIS_* env vars — see README)."
+    "First: use an installer already on this machine (~/acronis-installer, the" \
+    "current folder or /tmp) or download one. Download = pick the portal (Datacomm" \
+    "preset or custom URL + optional -C server), the version, and the installer" \
+    "auto-matched to the CPU. Then the token (mode-600 options-file, never in ps)," \
+    "an optional component, and the install with live output. Modes via" \
+    "ACRONIS_MODE: gui (default), manual (Acronis' own wizard), cli (ACRONIS_* vars)."
   ui_note "${YELLOW}u${RESET}${BOLD}  Uninstall agent" \
-    "Service summary, then two-step confirmation (yes, then type UNINSTALL)." \
-    "Optionally keeps config, logs & registration for a reinstall."
+    "Service summary, one Yes/No confirmation, then a FULL removal: agent, config," \
+    "logs and registration."
+  ui_note "${YELLOW}e${RESET}${BOLD}  Reinstall agent" \
+    "One Yes/No confirmation. Prepares the new installer first (local or download," \
+    "token optional), then removes the agent KEEPING config, logs & registration" \
+    "(--no-purge) and installs again. Cancel before removal = agent untouched."
   ui_note "${YELLOW}s${RESET}${BOLD}  Check services" \
     "aakore / acronis_mms / acronis_schedule / acronis_kmod_service + verdict."
   ui_note "${YELLOW}v${RESET}${BOLD}  Check components" \
@@ -1685,6 +1844,7 @@ manual_install() {
 #   ACRONIS_COMPONENT component id e.g. AgentForProxmox (default standard)
 #   ACRONIS_DEBUG     1 = installer -d verbose
 #   ACRONIS_KEEP_BIN  1 = keep downloaded .bin (default delete)
+#   ACRONIS_BIN       cli: path to a local agent .bin (skips the portal download)
 #   ACRONIS_ASCII     1 = ASCII-only symbols (old fonts / serial consoles)
 #   NO_COLOR          any value = no colours
 if [[ $MODE == manual ]]; then
