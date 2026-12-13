@@ -1,6 +1,11 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.1.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.1.1"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.1.1 — FIX: spinner line doubled ("Uninstalling agent ... 0sDone" + a
+#   second spinner line) when the command printed while the spinner redrew
+#   its line. run_bg now captures stdout/stderr in a temp file and shows the
+#   last 10 lines only on failure. Reinstall step counter fixed (was 7/9 ->
+#   8/10; the remove step is now counted from the start).
 # 3.1.0 — Uninstall agent: ONE Yes/No confirmation, always a full purge
 #   (two-step "type UNINSTALL" + keep-config question removed).
 #   NEW Reinstall agent (menu e): Yes/No, then the new installer is
@@ -499,17 +504,24 @@ spinner() {
 }
 
 # run cmd in background + spinner; prints ◇ done / ■ failed; RETURNS real rc
+# 3.1.1: the command's stdout/stderr go to a temp file, NOT the terminal —
+# programs that print while the spinner redraws its line with \r (e.g. the
+# Acronis uninstaller's "Done") broke the line: "... 0sDone" + a second
+# spinner line. On failure the last 10 lines are shown under the ■ line.
 run_bg() {
   local label=$1; shift
-  local t0=$SECONDS rc pid
-  "$@" & pid=$!
+  local t0=$SECONDS rc pid out
+  out=$(mktemp); CLEANUP_FILES+=("$out")
+  "$@" >"$out" 2>&1 & pid=$!
   spinner "$pid" "$label"
   wait "$pid"; rc=$?
   if (( rc == 0 )); then
     printf '%s%s%s  %s %s%ds%s\n' "$GREEN" "$S_DONE" "$RESET" "$label" "$DIM" "$((SECONDS-t0))" "$RESET"
   else
     printf '%s%s%s  %s %sfailed, exit %d (%ds)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" "$((SECONDS-t0))" "$RESET"
+    [[ -s $out ]] && tail -n 10 "$out" | ui_pipe
   fi
+  rm -f "$out"
   return "$rc"
 }
 
@@ -834,7 +846,7 @@ install_prepare() {
   if [[ -n $I_BIN ]]; then
     # ---- local installer: no portal, no download ----------------------
     I_FROM_LOCAL=1
-    STEP_TOTAL=5   # source, token, components, install, cleanup
+    STEP_TOTAL=$(( 5 + REINSTALL ))   # source, token, components, [remove], install, cleanup
     pat=$(arch_pattern)
     if [[ -n $pat ]] && ! basename "$I_BIN" | grep -qiE "$pat"; then
       warn "$(basename "$I_BIN") does not look like the installer for $(uname -m)"
@@ -851,7 +863,7 @@ install_prepare() {
     audit "install: local installer $I_BIN"
   else
     # ---- download from portal ------------------------------------------
-    STEP_TOTAL=9   # source, portal, version, files, arch, token, components, install, cleanup
+    STEP_TOTAL=$(( 9 + REINSTALL ))   # source, portal, version, files, arch, token, components, [remove], install, cleanup
     local DL
     step "Portal"
     if [[ $MODE == cli ]]; then
@@ -1227,7 +1239,6 @@ reinstall_agent() {
     pause
     return 1
   fi
-  STEP_TOTAL=$(( STEP_TOTAL + 1 ))
 
   step "Remove agent (keep config)"
   run_bg "Uninstalling agent (--no-purge)" "$UNINSTALLER" -a --no-purge

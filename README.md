@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.1.0-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.1.1-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -39,7 +39,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.1.0
+┌   ACRONIS AGENT TOOLS   v3.1.1
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -159,14 +159,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.0/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.1/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.1.0"
+# readonly VERSION="3.1.1"
 ```
 
 ### From a clone
@@ -181,7 +181,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.0/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.1/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -268,6 +268,13 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.1.1</b> — FIX: doubled spinner line + Reinstall step counter</summary>
+
+* Spinner line no longer doubles (`Uninstalling agent (--no-purge) 0sDone` followed by a second spinner line). Commands running behind a spinner (uninstaller, sysinfo, scp upload, package install) now have their output captured; on failure the last 10 lines are shown under the `■ failed` line.
+* Reinstall step counter is correct from the start (was `7/9` → `8/10`).
+
+</details>
 
 <details><summary><b>3.1.0</b> — Simpler uninstall, new Reinstall agent, local installer reuse</summary>
 
