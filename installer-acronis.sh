@@ -1,6 +1,33 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="2.13.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.0.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.0.0 — UI REDESIGN in the style of modern CLI tools (Vite / Astro /
+#   Clack prompts): ┌ │ └ guide rail, ◆ active / ◇ answered prompt states,
+#   arrow-key select menus (↑↓ j/k Home/End PgUp/PgDn, shortcut letters,
+#   Esc = cancel), y/n toggle confirms, masked password input, ◒◐◓◑
+#   spinner that ends in a ◇ done / ■ failed result line, █░ download bar,
+#   Vite-style status block with "ready in N ms". ACRONIS_ASCII=1 = pure
+#   ASCII symbols; NO_COLOR or non-TTY output = no colours (clean CI logs).
+#   FIXES found in review:
+#   - root check now runs BEFORE out_dir/audit write anything
+#   - set -u crashed on unset ACRONIS_RAIN / ACRONIS_TOKEN / USER
+#   - `umask 077` for the token file leaked into the whole session: every
+#     later log/report became 600 — unreadable over SFTP (restored now)
+#   - registration token was echoed on screen while typing (now masked)
+#   - menu item [10] was unreachable (read -n1 took "1" = Install)
+#   - token options-file stayed on disk after Ctrl-C (EXIT trap shreds it)
+#   - acropsh: TMPDIR export leaked to the session; manually provided
+#     acropsh.zip was deleted after every run; `file` binary required
+#     (absent on minimal images) — now `unzip -tq`; python3 pre-check
+#   - sysinfo: a failed run reported an OLD report as freshly collected
+#   - transfer: default "~/acronis-collected" was tilde-expanded LOCALLY;
+#     key-auth path skipped the mkdir pre-check and could block on a
+#     hidden password prompt (BatchMode=yes now); /tmp fallback was 777
+#     (world-readable logs) — now per-user dir, mode 700
+#   - install heartbeat delayed the result by up to 30s after exit
+#   - "WIB" clock printed the server's TZ (now TZ=Asia/Jakarta)
+#   - "delete installer" removed every CyberProtect*.bin, not just ours
+#   - Help page lacked Collect SysInfo / Traffic Debug / Transfer Outputs
 # 2.9.18 — FIX: acropsh service_summary reports (mkstemp names like
 #   tmpXXXX-service_summary.html) were never picked up by Transfer Outputs
 #   (pattern only had acropsh_*.log/zip). Now included; legacy reports in
@@ -128,77 +155,396 @@ readonly VERSION="2.13.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
 #  - post-install: verify acronis_mms active
 #  - dead code progress_bar dihapus
 
+
 set -uo pipefail
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
-# Reason: heredoc (help page) expands ${BOLD} literally without escape
-# interpretation, printing raw \033 codes. echo -e / printf %b elsewhere
-# treat already-real ESC chars identically, so this is safe everywhere.
 RED=$'\033[31m'; GREEN=$'\033[32m'; YELLOW=$'\033[33m'
 BLUE=$'\033[34m'; MAGENTA=$'\033[35m'; CYAN=$'\033[36m'
 BOLD=$'\033[1m'; WHITE=$'\033[37m'; RESET=$'\033[0m'; DIM=$'\033[2m'
+GRAY=$'\033[90m'; INV=$'\033[46;30m'   # 3.0.0: cyan badge (intro title)
+# 3.0.0: https://no-color.org + plain output when stdout is not a terminal
+if [[ -n ${NO_COLOR:-} || ! -t 1 ]]; then
+  RED='' GREEN='' YELLOW='' BLUE='' MAGENTA='' CYAN='' BOLD='' WHITE=''
+  RESET='' DIM='' GRAY='' INV=''
+fi
 
 # 2.8.0: multi-portal registry — "name|download_base|rain_url"
 # rain_url empty = trust the .bin's injected registration server
 PORTALS=(
   "Datacomm (cloudbackup.datacomm.co.id)|https://cloudbackup.datacomm.co.id/download/u/baas/4.0|"
 )
-DL_BASE="https://cloudbackup.datacomm.co.id/download/u/baas/4.0"
+# 3.0.0: host of the preset portal — used by the status probe, CVT, traffic debug
+PORTAL_HOST=$(sed -E 's#^[^|]*\|https?://([^/|]+).*#\1#' <<<"${PORTALS[0]}")
 
-# 2.9.0: MODE — "gui" (default interactive menu) or "cli" (automation).
-# CLI mode = no prompts: all install inputs come from ACRONIS_* env vars.
+# 2.9.0: MODE — "gui" (default interactive menu), "manual" or "cli" (automation).
 MODE=${ACRONIS_MODE:-gui}
 [[ $MODE != cli && $MODE != gui && $MODE != manual ]] && MODE=gui
 
-##############  UTILS  ########################
-log() { echo -e "${2:-}${BOLD}${1}${RESET}"; }
-success() { log "✅ ${1}" "$GREEN"; }
-error() { log "❌ ${1}" "$RED"; }
-warn()  { log "⚠️  ${1}" "$YELLOW"; }
-info()  { log "ℹ️  ${1}" "$BLUE"; }
+UPDATED="Dec 2026"   # 2.9.4: month/year of the last tool update
 
-# spinner v3 (2.7.0): ASCII chars only (braille broke on many terminal
-# fonts — PuTTY/Windows show boxes), plus elapsed seconds, line-clear \033[K
-spinner() {
-  local pid=$1 spin='-\|/' i=0 label=${2:-working} t0=$SECONDS
-  while kill -0 "$pid" 2>/dev/null; do
-    printf "\r\033[K  %s %s ... %ds " "${spin:i++%4:1}" "$label" "$((SECONDS-t0))"
-    sleep 0.15
+##############  PRE-CHECK  ####################
+# 3.0.0: moved up — previously out_dir + audit ran first and spat mkdir /
+# permission errors at non-root users before this message appeared.
+[[ $EUID -ne 0 ]] && { echo "Please run as root:  sudo $0"; exit 1; }
+
+##############  UI KIT (clack-style)  ##########
+# 3.0.0: one small prompt library — every screen of the tool is drawn with
+# these primitives so the look stays consistent:
+#   ┌  intro            ◆  active prompt      ●  info
+#   │  guide rail       ◇  answered / done    ▲  warning
+#   └  outro / footer   ■  cancelled / error
+UI_TTY=0; [[ -t 0 && -t 1 ]] && UI_TTY=1
+if [[ ${ACRONIS_ASCII:-0} == 1 ]]; then
+  S_BAR='|' S_START='+' S_END='+' S_ACTIVE='*' S_DONE='o' S_CANCEL='x'
+  S_WARN='!' S_ERR='x' S_INFO='i' S_OK='+' S_ON='>' S_OFF=' ' S_ARROW='>'
+  S_CHECK='v' S_CROSS='x' S_FULL='#' S_EMPTY='-' S_DOT='-' S_ELL='~'
+  S_MASK='*' S_SEP='-'
+  S_SPIN=('-' '\' '|' '/')
+else
+  S_BAR='│' S_START='┌' S_END='└' S_ACTIVE='◆' S_DONE='◇' S_CANCEL='■'
+  S_WARN='▲' S_ERR='■' S_INFO='●' S_OK='◆' S_ON='●' S_OFF='○' S_ARROW='➜'
+  S_CHECK='✓' S_CROSS='✗' S_FULL='█' S_EMPTY='░' S_DOT='·' S_ELL='…'
+  S_MASK='•' S_SEP='─'
+  S_SPIN=('◒' '◐' '◓' '◑')
+fi
+
+_ui_size() { local s; s=$( { stty size </dev/tty; } 2>/dev/null ) || s="24 80"; echo "$s"; }
+_ui_cols() { local s; s=$(_ui_size); s=${s#* }; [[ $s =~ ^[0-9]+$ && $s -gt 20 ]] && echo "$s" || echo 80; }
+_ui_rows() { local s; s=$(_ui_size); s=${s% *}; [[ $s =~ ^[0-9]+$ && $s -gt 5 ]] && echo "$s" || echo 24; }
+# number of terminal rows a plain-text line of length $1 occupies
+_ui_nlines() { local len=$1 cols=$2; (( len < 1 )) && len=1; echo $(( (len - 1) / cols + 1 )); }
+
+ui_cursor_hide() { (( UI_TTY )) && printf '\033[?25l'; return 0; }
+ui_cursor_show() { (( UI_TTY )) && printf '\033[?25h'; return 0; }
+
+ui_bar()  { printf '%s%s%s\n' "$GRAY" "$S_BAR" "$RESET"; }
+ui_line() { printf '%s%s%s  %s\n' "$GRAY" "$S_BAR" "$RESET" "$*"; }
+# pipe filter: prefix every line of a command's output with the guide rail
+ui_pipe() {
+  local l
+  while IFS= read -r l || [[ -n $l ]]; do
+    l=${l##*$'\r'}   # keep only the last frame of \r progress lines
+    printf '%s%s%s  %s%s%s\n' "$GRAY" "$S_BAR" "$RESET" "$DIM" "$l" "$RESET"
   done
-  printf "\r\033[K"
+}
+ui_intro() {   # title [subtitle]
+  printf '\n%s%s%s  %s %s %s  %s\n' "$GRAY" "$S_START" "$RESET" "$INV$BOLD" "$1" "$RESET" "${2:+$DIM$2$RESET}"
+}
+ui_outro() { ui_bar; printf '%s%s%s  %s\n\n' "$GRAY" "$S_END" "$RESET" "$*"; }
+ui_section() {   # done-style heading inside a flow
+  ui_bar
+  printf '%s%s%s  %s%s%s%s\n' "$GREEN" "$S_DONE" "$RESET" "$BOLD" "$1" "$RESET" "${2:+  $DIM$2$RESET}"
+}
+ui_note() {      # title line...
+  local t=$1 l; shift
+  ui_section "$t"
+  for l in "$@"; do ui_line "$l"; done
+}
+# symbol + message; extra lines of a multi-line message hang on the rail
+_ui_sym() {
+  local color=$1 sym=$2 msg=$3 l first=1
+  while IFS= read -r l; do
+    if (( first )); then printf '%s%s%s  %s\n' "$color" "$sym" "$RESET" "$l"; first=0
+    else printf '%s%s%s  %s\n' "$GRAY" "$S_BAR" "$RESET" "$l"; fi
+  done <<< "$msg"
 }
 
-# jalankan cmd background + spinner, RETURN exit code asli via wait
+# ---- select ------------------------------------------------------------
+# ui_select OUTVAR "message" DEFAULT_INDEX "key|label|hint" ...
+#   key  = optional one-letter shortcut (selects immediately)
+#   sets OUTVAR to the chosen index; returns 1 on Esc / EOF (cancelled)
+_ui_opt() {   # idx cur key label hint cols labelwidth
+  local _i=$1 _c=$2 _k=$3 _l=$4 _h=$5 _cols=$6 _lw=${7:-0} _room
+  _room=$(( _cols - 8 - (${#_k} ? 2 : 0) ))
+  (( ${#_l} > _room )) && _l="${_l:0:_room-1}$S_ELL"
+  _room=$(( _room - ${#_l} - 2 ))
+  if (( _room < 4 )); then _h=''; elif (( ${#_h} > _room )); then _h="${_h:0:_room-1}$S_ELL"; fi
+  # pad the label so hints line up in one column (when it still fits)
+  (( _lw > ${#_l} && ${#_h} + _lw - ${#_l} <= _room )) && printf -v _l '%-*s' "$_lw" "$_l"
+  local _key=''
+  [[ -n $_k ]] && _key="$YELLOW$_k$RESET "
+  if (( _i == _c )); then
+    printf '\r\033[K%s%s%s  %s%s%s %s%s%s%s  %s%s%s\n' "$CYAN" "$S_BAR" "$RESET" \
+      "$GREEN" "$S_ON" "$RESET" "$_key" "$BOLD" "$_l" "$RESET" "$DIM" "$_h" "$RESET"
+  else
+    printf '\r\033[K%s%s%s  %s%s%s %s%s%s%s  %s%s%s\n' "$CYAN" "$S_BAR" "$RESET" \
+      "$DIM" "$S_OFF" "$RESET" "$_key" "$DIM" "$_l" "$RESET" "$GRAY" "$_h" "$RESET"
+  fi
+}
+_ui_collapse() {  # lines msg value state(done|cancel)
+  printf '\033[%dA\r\033[J' "$1"
+  if [[ $4 == cancel ]]; then
+    printf '%s%s%s  %s\n' "$RED" "$S_CANCEL" "$RESET" "$2"
+    ui_line "${DIM}cancelled${RESET}"
+  else
+    printf '%s%s%s  %s\n' "$GREEN" "$S_DONE" "$RESET" "$2"
+    ui_line "$DIM$3$RESET"
+  fi
+}
+ui_select() {
+  local _var=$1 _msg=$2 _cur=${3:-0}; shift 3
+  local -a _opts=("$@")
+  local _n=${#_opts[@]} _i _k _l _h _key _rest _hit _num
+  (( _n == 0 )) && return 1
+  (( _cur < 0 || _cur >= _n )) && _cur=0
+  ui_bar
+  if (( ! UI_TTY )); then   # plain numbered fallback (piped / no terminal)
+    printf '%s  %s\n' "$S_ACTIVE" "$_msg"
+    for _i in "${!_opts[@]}"; do
+      IFS='|' read -r _k _l _h <<<"${_opts[$_i]}"
+      ui_line "$((_i+1))) $_l${_h:+  - $_h}"
+    done
+    while :; do
+      read -rp "$S_BAR  number [$((_cur+1))]: " _num || return 1
+      [[ -z $_num ]] && _num=$((_cur+1))
+      [[ $_num =~ ^[0-9]+$ ]] && (( _num >= 1 && _num <= _n )) && break
+    done
+    printf -v "$_var" '%s' "$((_num-1))"
+    return 0
+  fi
+  local _cols _max _vis _top=0 _lines _drawn=0 _foot _lw=0
+  _cols=$(_ui_cols)
+  for _i in "${!_opts[@]}"; do
+    IFS='|' read -r _k _l _h <<<"${_opts[$_i]}"
+    (( ${#_l} > _lw )) && _lw=${#_l}
+  done
+  _max=$(( $(_ui_rows) - 6 )); (( _max > 12 )) && _max=12; (( _max < 3 )) && _max=3
+  _vis=$(( _n < _max ? _n : _max ))
+  _lines=$(( _vis + 2 ))
+  ui_cursor_hide
+  while :; do
+    (( _cur < _top )) && _top=$_cur
+    (( _cur >= _top + _vis )) && _top=$(( _cur - _vis + 1 ))
+    (( _drawn )) && printf '\033[%dA' "$_lines"
+    _drawn=1
+    printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$_msg" "$RESET"
+    for (( _i = _top; _i < _top + _vis; _i++ )); do
+      IFS='|' read -r _k _l _h <<<"${_opts[$_i]}"
+      _ui_opt "$_i" "$_cur" "$_k" "$_l" "$_h" "$_cols" "$_lw"
+    done
+    _foot="up/down move ${S_DOT} enter select ${S_DOT} esc cancel"
+    (( _n > _vis )) && _foot="$((_cur+1))/$_n ${S_DOT} $_foot"
+    printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_END" "$RESET" "$DIM" "$_foot" "$RESET"
+    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1; }
+    case $_key in
+      $'\e')
+        _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
+        case $_rest in
+          '[A'|'OA') (( _cur = _cur > 0 ? _cur - 1 : _n - 1 ));;
+          '[B'|'OB') (( _cur = _cur < _n - 1 ? _cur + 1 : 0 ));;
+          '[H'|'OH') _cur=0;;
+          '[F'|'OF') _cur=$(( _n - 1 ));;
+          '[5') read -rsn1 -t 0.05 _ || true; (( _cur = _cur - _vis < 0 ? 0 : _cur - _vis ));;
+          '[6') read -rsn1 -t 0.05 _ || true; (( _cur = _cur + _vis > _n - 1 ? _n - 1 : _cur + _vis ));;
+          '') _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
+        esac;;
+      ''|' ') break;;
+      *)
+        _hit=-1
+        for _i in "${!_opts[@]}"; do
+          IFS='|' read -r _k _ _ <<<"${_opts[$_i]}"
+          [[ -n $_k && ${_k,,} == "${_key,,}" ]] && { _hit=$_i; break; }
+        done
+        if (( _hit >= 0 )); then _cur=$_hit; break; fi
+        case $_key in
+          k) (( _cur = _cur > 0 ? _cur - 1 : _n - 1 ));;
+          j) (( _cur = _cur < _n - 1 ? _cur + 1 : 0 ));;
+        esac;;
+    esac
+  done
+  IFS='|' read -r _k _l _h <<<"${_opts[$_cur]}"
+  _ui_collapse "$_lines" "$_msg" "$_l" done
+  ui_cursor_show
+  printf -v "$_var" '%s' "$_cur"
+}
+
+# ---- text / password ----------------------------------------------------
+# ui_text OUTVAR "message" [default] [required 0|1] [hint] [secret 0|1]
+#   returns 1 on EOF (Ctrl-D)
+ui_text() {
+  local _var=$1 _msg=$2 _def=${3:-} _req=${4:-0} _ph=${5:-} _sec=${6:-0}
+  local _val='' _typed='' _extra=0 _cols _up _shown
+  ui_bar
+  if (( ! UI_TTY )); then
+    if (( _sec )); then read -rsp "$_msg: " _typed || return 1; echo
+    else read -rp "$_msg${_def:+ [$_def]}: " _typed || return 1; fi
+    _val=${_typed:-$_def}
+    [[ $_req == 1 && -z $_val ]] && return 1
+    printf -v "$_var" '%s' "$_val"
+    return 0
+  fi
+  _cols=$(_ui_cols)
+  while :; do
+    printf '%s%s%s  %s%s%s%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$_msg" "$RESET" "${_def:+ $DIM($_def)$RESET}"
+    [[ -n $_ph ]] && printf '%s%s%s  %s%s%s\n' "$CYAN" "$S_BAR" "$RESET" "$DIM" "$_ph" "$RESET"
+    if (( _sec )); then
+      IFS= read -rsp "$CYAN$S_BAR$RESET  " _typed || { echo; return 1; }
+      echo
+    else
+      IFS= read -rp "$CYAN$S_BAR$RESET  " _typed || { echo; return 1; }
+    fi
+    _val=${_typed:-$_def}
+    # rows to erase: header + hint + input line (wrap-aware) + old error lines
+    _up=$(( $(_ui_nlines $(( 3 + ${#_msg} + (${#_def} ? ${#_def} + 3 : 0) )) "$_cols") \
+          + (${#_ph} ? $(_ui_nlines $(( 3 + ${#_ph} )) "$_cols") : 0) \
+          + $(_ui_nlines $(( 3 + (_sec ? 0 : ${#_typed}) )) "$_cols") + _extra ))
+    printf '\033[%dA\r\033[J' "$_up"
+    if [[ $_req == 1 && -z $_val ]]; then
+      printf '%s%s%s  %s\n' "$YELLOW" "$S_WARN" "$RESET" "$_msg"
+      ui_line "${YELLOW}a value is required${RESET}"
+      _extra=2
+      continue
+    fi
+    break
+  done
+  if (( _sec )); then
+    if [[ -n $_val ]]; then
+      printf -v _shown '%*s' "$(( ${#_val} > 16 ? 16 : ${#_val} ))" ''
+      _shown=${_shown// /$S_MASK}
+    else _shown='(empty)'; fi
+  else
+    _shown=${_val:-(empty)}
+  fi
+  printf '%s%s%s  %s\n' "$GREEN" "$S_DONE" "$RESET" "$_msg"
+  ui_line "$DIM$_shown$RESET"
+  printf -v "$_var" '%s' "$_val"
+}
+ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
+
+# ---- confirm -------------------------------------------------------------
+# ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
+#   y / n keys answer at once, arrows/tab toggle, enter accepts; Esc = n
+ui_confirm() {
+  local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a
+  [[ $_def == y ]] && _cur=0 || _cur=1
+  ui_bar
+  if (( ! UI_TTY )); then
+    read -rp "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " _a || _a=''
+    _a=${_a:-$_def}
+    [[ $_a =~ ^[Yy] ]] && printf -v "$_var" y || printf -v "$_var" n
+    return 0
+  fi
+  ui_cursor_hide
+  local _drawn=0 _y _n
+  while :; do
+    (( _drawn )) && printf '\033[2A'
+    _drawn=1
+    printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$_msg" "$RESET"
+    if (( _cur == 0 )); then
+      _y="$GREEN$S_ON$RESET Yes"; _n="$DIM$S_OFF No$RESET"
+    else
+      _y="$DIM$S_OFF Yes$RESET"; _n="$GREEN$S_ON$RESET No"
+    fi
+    printf '\r\033[K%s%s%s  %s %s/ %s\n' "$CYAN" "$S_BAR" "$RESET" "$_y" "$DIM" "$RESET$_n"
+    IFS= read -rsn1 _key || { _cur=1; break; }
+    case $_key in
+      y|Y) _cur=0; break;;
+      n|N) _cur=1; break;;
+      ''|' ') break;;
+      $'\t'|h|l) _cur=$(( 1 - _cur ));;
+      $'\e')
+        _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
+        case $_rest in
+          '[A'|'[B'|'[C'|'[D'|'OA'|'OB'|'OC'|'OD') _cur=$(( 1 - _cur ));;
+          '') _cur=1; break;;
+        esac;;
+    esac
+  done
+  printf '\033[2A\r\033[J%s%s%s  %s\n' "$GREEN" "$S_DONE" "$RESET" "$_msg"
+  ui_line "$DIM$( (( _cur == 0 )) && echo Yes || echo No )$RESET"
+  ui_cursor_show
+  (( _cur == 0 )) && printf -v "$_var" y || printf -v "$_var" n
+}
+
+##############  UTILS  ########################
+# 3.0.0: same names/signatures as before — every call site now renders
+# clack-style without touching the logic around it.
+log()     { ui_line "${2:-}${1}${RESET}"; }
+success() { _ui_sym "$GREEN"  "$S_OK"   "$1"; }
+error()   { _ui_sym "$RED"    "$S_ERR"  "$1"; }
+warn()    { _ui_sym "$YELLOW" "$S_WARN" "$1"; }
+info()    { _ui_sym "$BLUE"   "$S_INFO" "$1"; }
+
+# spinner v4 (3.0.0): clack frames ◒◐◓◑ (ASCII - \ | / with ACRONIS_ASCII=1)
+# + elapsed seconds; silent wait when output is not a terminal
+spinner() {
+  local pid=$1 label=${2:-working} t0=$SECONDS i=0
+  if (( ! UI_TTY )); then
+    printf '%s  %s ...\n' "$S_INFO" "$label"
+    while kill -0 "$pid" 2>/dev/null; do sleep 1; done
+    return 0
+  fi
+  ui_cursor_hide
+  while kill -0 "$pid" 2>/dev/null; do
+    printf '\r\033[K%s%s%s  %s %s%ds%s' "$MAGENTA" "${S_SPIN[i++ % ${#S_SPIN[@]}]}" "$RESET" \
+      "$label" "$DIM" "$((SECONDS-t0))" "$RESET"
+    sleep 0.12
+  done
+  printf '\r\033[K'
+  ui_cursor_show
+}
+
+# run cmd in background + spinner; prints ◇ done / ■ failed; RETURNS real rc
 run_bg() {
   local label=$1; shift
-  "$@" & local pid=$!
+  local t0=$SECONDS rc pid
+  "$@" & pid=$!
   spinner "$pid" "$label"
-  wait "$pid"
+  wait "$pid"; rc=$?
+  if (( rc == 0 )); then
+    printf '%s%s%s  %s %s%ds%s\n' "$GREEN" "$S_DONE" "$RESET" "$label" "$DIM" "$((SECONDS-t0))" "$RESET"
+  else
+    printf '%s%s%s  %s %sfailed, exit %d (%ds)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" "$((SECONDS-t0))" "$RESET"
+  fi
+  return "$rc"
 }
 
 pause() {
   [[ $MODE == cli || $MODE == manual ]] && return 0
-  echo
-  read -n1 -rp "$(echo -e "${YELLOW}Press any key to return to menu...${RESET}")"
+  ui_bar
+  printf '%s%s%s  %sPress any key to return to the menu%s' "$GRAY" "$S_END" "$RESET" "$DIM" "$RESET"
+  read -rsn1 _ || true
   echo
 }
+
+# 3.0.0: files that must never outlive the script (token options-file,
+# askpass helper, staging dirs) — removed on ANY exit, Ctrl-C included
+CLEANUP_FILES=()
+on_exit() {
+  local f
+  ui_cursor_show
+  for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
+    [[ -e $f ]] || continue
+    if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
+    else rm -rf "$f"; fi
+  done
+}
+trap on_exit EXIT
+trap 'echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit 130' INT TERM
 
 # 2.4.0: persistent audit trail — every action + result lands in one log
 AUDIT_LOG="/var/log/acronis-tools-$(hostname).log"   # root copy (2.5.1)
 audit() {
   echo "[$(date '+%F %T')] $*" >> "$AUDIT_LOG"
   [[ -n ${OUT_DIR:-} && -d $OUT_DIR ]] && echo "[$(date '+%F %T')] $*" >> "$OUT_DIR/audit.log"
+  return 0
 }
 
-# 2.4.0: numbered step label for guided flows
-step() { echo; echo -e "${BOLD}${CYAN}━━ Step $1: ${2}${RESET}"; }
+# 2.4.0 / 3.0.0: numbered step label for the guided install flow
+STEP_TOTAL=8
+step() {
+  ui_bar
+  printf '%s%s%s  %s%s%s  %sstep %d/%d%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$2" "$RESET" \
+    "$DIM" "$(( $1 + 1 ))" "$STEP_TOTAL" "$RESET"
+}
 
 # 2.5.1: per-user output directory — all tool outputs land in the
 # real (sudo-invoking) user's ~/acronis-installer so they are visible
 # over SFTP without root. Falls back to /root when no SUDO_USER.
 out_dir() {
-  local ru=${SUDO_USER:-$USER}
+  local ru=${SUDO_USER:-${USER:-root}}   # 3.0.0: USER may be unset (set -u)
   local rh; rh=$(getent passwd "$ru" | cut -d: -f6)
   [[ -z $rh || $rh == /nonexistent ]] && rh=/root
   OUT_DIR="$rh/acronis-installer"
@@ -209,239 +555,150 @@ out_dir() {
 OUT_DIR=$(out_dir)
 audit "output dir: $OUT_DIR"
 
-# 2.4.0: colored service summary table (reused by check + uninstall)
+# 3.0.0: service list (replaces the box table — no column-width math, the
+# old one was off by one in the Description column)
 svc_table() {
-  local svc desc colored
-  printf "%b\n" "${BOLD}┌───────────────────────┬───────────────────────────────┬──────────┐${RESET}"
-  printf "%b\n" "${BOLD}│ Service               │ Description                   │ State    │${RESET}"
-  printf "%b\n" "${BOLD}├───────────────────────┼───────────────────────────────┼──────────┤${RESET}"
+  local svc desc
+  ui_section "Services"
   while [[ $# -ge 2 ]]; do
     svc=$1; desc=$2; shift 2
     if systemctl is-active --quiet "$svc" 2>/dev/null; then
-      colored="${GREEN}active  ${RESET}"
+      printf '%s%s%s  %s%s %-8s%s  %-22s %s%s%s\n' "$GRAY" "$S_BAR" "$RESET" "$GREEN" "$S_ON" "active" "$RESET" "$svc" "$DIM" "$desc" "$RESET"
     else
-      colored="${RED}inactive${RESET}"
+      printf '%s%s%s  %s%s %-8s%s  %-22s %s%s%s\n' "$GRAY" "$S_BAR" "$RESET" "$RED" "$S_OFF" "inactive" "$RESET" "$svc" "$DIM" "$desc" "$RESET"
     fi
-    printf "%b %-21s %b %-28s %b %b %b\n" "${BOLD}│${RESET}" "$svc" "${BOLD}│${RESET}" "$desc" "${BOLD}│${RESET}" "$colored" "${BOLD}│${RESET}"
   done
-  printf "%b\n" "${BOLD}└───────────────────────┴───────────────────────────────┴──────────┘${RESET}"
 }
 
-##############  PRE-CHECK  ####################
-[[ $EUID -ne 0 ]] && { echo "Please run as root"; exit 1; }
-
-##############  MENU DRAWER  ##################
-# 2.9.9: locale-independent column counting (hoisted out of draw_box for reuse)
-display_width() {
-  local clean
-  clean=$(echo -e "$1" | sed 's/\x1b\[[0-9;]*m//g')
-  # 2.9.8: count columns robustly — strip non-ASCII bytes first (the only
-  # non-ASCII left in box lines is the • separator). wc -m counts BYTES in
-  # C locale and codepoints in UTF-8; neither equals columns for •.
-  # Column-truth: ASCII chars = 1 col; • = 1 col -> count = ASCII + non-ASCII
-  # groups. Simpler: replace non-ASCII runs with a single char each.
-  local ascii non
-  ascii=$(printf '%s' "$clean" | LC_ALL=C grep -o '[ -~]' | wc -l)
-  non=$(printf '%s' "$clean" | LC_ALL=C grep -oE '[^ -~]+' | wc -l)
-  echo $((ascii + non))
+kmod_note() {
+  # kmod oneshot service: inactive after build = normal
+  if ! systemctl is-active --quiet acronis_kmod_service 2>/dev/null; then
+    ui_line "${DIM}acronis_kmod_service inactive is NORMAL — it is a one-shot DKMS helper${RESET}"
+    ui_line "${DIM}that builds the snapapi kernel module, then exits. Check: lsmod | grep snapapi${RESET}"
+  fi
 }
 
-draw_box() {
-  local -a lines=("$@")
-  # 2.9.9: width shrink-wraps to the widest line (fixed 44 clipped long
-  # lines and left a ragged right side on short ones)
-  local width=0 w ln
-  for ln in "${lines[@]}"; do
-    w=$(display_width "$ln")
-    (( w > width )) && width=$w
-  done
-  (( width < 20 )) && width=20
-
-  local border
-  border=$(printf '─%.0s' $(seq 1 "$width"))
-  printf "%b╭─%s─╮%b\n" "$CYAN" "$border" "$RESET"
-  local pad padl
-  for ln in "${lines[@]}"; do
-    # 2.9.7: center each line — left pad split across both sides for a
-    # symmetric header box (was left-anchored => ragged right side)
-    pad=$((width - $(display_width "$ln")))
-    [[ $pad -lt 0 ]] && pad=0
-    padl=$((pad / 2))
-    printf "%b│%b %*s%s%*s %b │%b\n" "$CYAN" "$RESET" "$padl" "" "$ln" $((pad - padl)) "" "$CYAN" "$RESET"
-  done
-  printf "%b╰─%s─╯%b\n" "$CYAN" "$border" "$RESET"
-}
-
-# 2.4.2: menu footer — installed Acronis agent version + service state
+##############  STATUS (menu header)  ##########
+# 2.4.2: installed Acronis agent version
 agent_version() {
   local v=""
-  # a) official version file (aakore)
   if [[ -r /opt/acronis/var/aakore/installer.version ]]; then
-    local maj min pat build
-    maj=$(grep -oP 'MAJOR_VERSION=\K[0-9]+' /opt/acronis/var/aakore/installer.version 2>/dev/null)
-    min=$(grep -oP 'MINOR_VERSION=\K[0-9]+' /opt/acronis/var/aakore/installer.version 2>/dev/null)
-    pat=$(grep -oP 'PATCH_VERSION=\K[0-9]+' /opt/acronis/var/aakore/installer.version 2>/dev/null)
-    build=$(grep -oP 'BUILD_NUMBER=\K[0-9]+' /opt/acronis/var/aakore/installer.version 2>/dev/null)
+    local f=/opt/acronis/var/aakore/installer.version maj min pat build
+    maj=$(grep -oP 'MAJOR_VERSION=\K[0-9]+' "$f" 2>/dev/null)
+    min=$(grep -oP 'MINOR_VERSION=\K[0-9]+' "$f" 2>/dev/null)
+    pat=$(grep -oP 'PATCH_VERSION=\K[0-9]+' "$f" 2>/dev/null)
+    build=$(grep -oP 'BUILD_NUMBER=\K[0-9]+' "$f" 2>/dev/null)
     [[ -n $maj ]] && v="$maj.$min.$pat${build:+ build $build}"
   fi
-  # b) fallback: dpkg/rpm package version
   if [[ -z $v ]]; then
     v=$(dpkg-query -W -f'${Version}' 'acronis-mms' 2>/dev/null) || true
     [[ -z $v ]] && v=$(rpm -q --qf '%{VERSION}' acronis-mms 2>/dev/null) || true
   fi
-  # c) fallback: aakore CLI
   if [[ -z $v ]]; then
     v=$(/opt/acronis/aakore version 2>/dev/null | grep -oP 'version \K[0-9.+]+' ) || true
   fi
   echo "$v"
 }
 
-agent_status_line() {
-  local ver; ver=$(agent_version)
-  [[ -n $ver ]] && ver=" (v$ver)"
-  if systemctl is-active --quiet acronis_mms 2>/dev/null; then
-    echo -e " ${GREEN}●${RESET} Agent: ${GREEN}running${RESET}   ${BOLD}acronis_mms active${RESET}$ver   ${BOLD}tool v${VERSION}${RESET}"
-  elif [[ -n $ver ]]; then
-    echo -e " ${RED}○${RESET} Agent: ${RED}stopped${RESET}   ${BOLD}acronis_mms inactive${RESET}$ver   ${BOLD}tool v${VERSION}${RESET}"
-  else
-    echo -e " ${RED}○${RESET} Agent: ${RED}not installed${RESET}   ${BOLD}tool v${VERSION}${RESET}"
-  fi
-}
-
-# 2.9.9: host identity — hostname + primary-NIC IP only (the NIC that owns
-# the default route's source address), shown in the status block.
-host_status_line() {
-  local hn ip
-  hn=$(hostname)
+status_host() {
+  local ip
   ip=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[0-9.]+')
-  [[ -z $ip ]] && ip="no route"
-  echo -e " ${BOLD}Host:${RESET} $hn   ${BOLD}IP:${RESET} $ip"
+  echo "$(hostname) ${DIM}${S_DOT} ${ip:-no route}${RESET}"
 }
-
-# 2.9.7: portal connectivity status — quick TCP probe (443) with short
-# timeout, no wget/curl body fetch: menu stays snappy even if portal is down
-portal_status_line() {
-  local host="cloudbackup.datacomm.co.id"
-  local ok
-  if timeout 3 bash -c "exec 3<>/dev/tcp/${host}/443" 2>/dev/null; then
-    ok=1
+status_agent() {
+  local ver; ver=$(agent_version)
+  if systemctl is-active --quiet acronis_mms 2>/dev/null; then
+    echo "${GREEN}${S_ON} running${RESET}  ${DIM}acronis_mms${ver:+ ${S_DOT} v$ver}${RESET}"
+  elif [[ -n $ver ]]; then
+    echo "${RED}${S_OFF} stopped${RESET}  ${DIM}acronis_mms inactive ${S_DOT} v$ver${RESET}"
   else
-    ok=0
+    echo "${YELLOW}${S_OFF} not installed${RESET}"
   fi
-  if [[ $ok == 1 ]]; then
-    echo -e " ${GREEN}●${RESET} Portal: ${GREEN}reachable${RESET}   ${BOLD}https://${host}${RESET}"
+}
+# 2.9.7: TCP probe :443, 3s timeout — menu stays snappy if portal is down
+status_portal() {
+  if timeout 3 bash -c "exec 3<>/dev/tcp/${PORTAL_HOST}/443" 2>/dev/null; then
+    echo "${GREEN}${S_ON} reachable${RESET}  ${DIM}https://${PORTAL_HOST}${RESET}"
   else
-    echo -e " ${RED}○${RESET} Portal: ${RED}unreachable${RESET}   ${BOLD}https://${host}${RESET}"
+    echo "${RED}${S_OFF} unreachable${RESET}  ${DIM}https://${PORTAL_HOST}${RESET}"
   fi
 }
 
 ##############  MAIN MENU  ####################
+# 3.0.0: arrow-key menu with shortcut letters. Every item is reachable by
+# its letter (the old numbered menu could not reach [10] with read -n1).
+MENU_ITEMS=(
+  "i|Install agent|guided multi-portal install"
+  "u|Uninstall agent|remove agent, two-step confirm"
+  "s|Check services|service status + health verdict"
+  "v|Check components|inventory installed components"
+  "a|acropsh health check|official Acronis health check"
+  "c|CVT port checker|MSP ports to the portal"
+  "r|Collect sysinfo|official system report (KB)"
+  "d|Backup traffic debug|live RX/TX monitor for stuck backups"
+  "t|Transfer outputs|send logs + reports via SCP"
+  "k|Clean artifacts|remove leftover tool files"
+  "h|Help|usage guide + contacts"
+  "q|Exit|quit to the shell"
+)
+LAST_MENU=0
+
 show_main_menu() {
-  local UPDATED="Sep 2026"   # 2.9.4: month/year of the last tool update
-  local key
+  local t0 ms host agent portal sel key
+  t0=$(date +%s%N)
+  host=$(status_host); agent=$(status_agent); portal=$(status_portal)
+  ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+  clear
+  ui_intro "ACRONIS AGENT TOOLS" "v$VERSION"
+  ui_line "${DIM}Acronis Cyber Protect agent toolkit ${S_DOT} dcloud.co.id ${S_DOT} updated $UPDATED${RESET}"
+  ui_bar
+  ui_line "${GREEN}${S_ARROW}${RESET}  ${BOLD}Host${RESET}     $host"
+  ui_line "${GREEN}${S_ARROW}${RESET}  ${BOLD}Agent${RESET}    $agent"
+  ui_line "${GREEN}${S_ARROW}${RESET}  ${BOLD}Portal${RESET}   $portal"
+  ui_line "${DIM}${S_ARROW}  $(TZ=Asia/Jakarta date '+%a %d %b %Y %H:%M') WIB ${S_DOT} ready in ${RESET}${BOLD}${ms} ms${RESET}"
 
-  # 2.9.6: one-shot intro splash — shield "arming" pulse (suits a protection
-  # tool): banner + growing cyan bars, then menu paints
-  splash() {
-    local i w
-    clear
-    echo
-    printf '   🛡️\n\n'   # 2.9.8: shield lives in the splash now
-    draw_box \
-      'Acronis Cyber Protect Agent Tools' \
-      "$VERSION • https://dcloud.co.id"
-    echo
-    for i in 1 2 3 4 5 6 7 8; do
-      w=$((i * 4))
-      printf '%b█%*s' "$CYAN" "$w" ''
-      printf '%b\r' "$RESET"
-      sleep 0.05
-    done
-    printf '%b%*s\n%b' "$CYAN" 32 '' "$RESET"
-    sleep 0.30
-  }
-
-  # 2.9.6: menu painted ONCE; clock updated in-place via cursor move —
-  # no clear+redraw each second => no glitch/flicker. Clock refresh: 30s.
-  render_menu() {
-    clear
-    # 2.9.9: updated-date + live clock moved INSIDE the box as a third
-    # centered line (was printed below the box, left-anchored, overflowing
-    # past the right border). Pure ASCII per the 2.9.8 lesson.
-    draw_box \
-      'Acronis Cyber Protect Agent Tools' \
-      "$VERSION • https://dcloud.co.id" \
-      "Updated: $UPDATED - $(date '+%a %d %b %Y • %H:%M:%S') WIB"
-    echo
-    log "Choose action:" "$BOLD"
-
-  # 2.9.5: aligned menu + one-line English descriptions per item
-  printf " $GREEN[1] Install Agent       $YELLOW(i)$RESET ${DIM}guided multi-portal agent install$RESET\n"
-  printf " $RED[2] Uninstall Agent     $YELLOW(u)$RESET ${DIM}remove agent (two-step confirm)$RESET\n"
-  printf " $BLUE[3] Check Services      $YELLOW(s)$RESET ${DIM}service status + health verdict$RESET\n"
-  printf " $MAGENTA[4] acropsh Tool        $YELLOW(a)$RESET ${DIM}official Acronis health check$RESET\n"
-  printf " $CYAN[5] CVT Tool            $YELLOW(c)$RESET ${DIM}MSP port checker to portal$RESET\n"
-  printf " $YELLOW[6] Clean Artifacts     $YELLOW(k)$RESET ${DIM}remove leftover tool files$RESET\n"
-  printf " $CYAN[8] Check Components    $YELLOW(v)$RESET ${DIM}inventory installed components$RESET\n"
-  printf " $BLUE[9] Collect SysInfo     $YELLOW(r)$RESET ${DIM}official system report (KB)$RESET\n"
-  printf " $GREEN[10] Backup Traffic Debug $YELLOW(d)$RESET ${DIM}live RX/TX monitor for stuck backups$RESET\n"
-  printf " $MAGENTA[T] Transfer Outputs   $YELLOW(t)$RESET ${DIM}send logs+reports to another host$RESET\n"
-
-  # 2.9.4: Help & Exit in their own misc column (not operational items)
-  printf "%b ╾───────┤ misc ├───────╼%b\n" "$CYAN" "$RESET"
-  printf " $WHITE[7] Help                $YELLOW(h)$RESET ${DIM}usage guide + contacts$RESET\n"
-  printf " $RED[0] Exit               $YELLOW(q)$RESET ${DIM}quit to the shell$RESET"
-
-
-    printf "\n\n"          # 2.9.7: blank line between Exit and status block
-    host_status_line      # 2.9.9: hostname + primary-NIC IP
-    agent_status_line
-    portal_status_line
-    printf "\n"
-  }
-
-  splash
-  # 2.9.6: clock redraw every 30s (was 1s) — glitch/flicker reduced 30x;
-  # full repaint chosen over cursor-jump tricks (fragile in web terminals)
-  while :; do
-    render_menu
-    if read -rp "Press key (shortcut in yellow): " -n1 -t 30 key; then
-      echo
-      break
-    fi
-  done
-  case "${key,,}" in
-    i|1) audit "MENU: install_agent start";  install_agent  && audit "ACTION install_agent: OK"   || { audit "ACTION install_agent: FAILED"; warn "Install finished with error"; };;
-    u|2) audit "MENU: uninstall_agent start"; uninstall_agent && audit "ACTION uninstall_agent: OK" || { audit "ACTION uninstall_agent: FAILED"; warn "Uninstall finished with error"; };;
-    s|3) audit "MENU: check_services"; check_services;;
-    a|4) audit "MENU: acropsh start"; run_acropsh && audit "ACTION acropsh: OK" || { audit "ACTION acropsh: FAILED"; warn "acropsh finished with error"; };;
-    c|5) audit "MENU: cvt start"; run_cvt_tool && audit "ACTION cvt: OK" || { audit "ACTION cvt: FAILED"; warn "CVT finished with error"; };;
-    k|6) audit "MENU: cleanup artifacts"; cleanup;;
-    h|7) audit "MENU: help"; show_help;;
-    v|8) audit "MENU: check components"; check_components;;
-    r|9) audit "MENU: collect sysinfo start"; collect_sysinfo && audit "ACTION collect_sysinfo: OK" || { audit "ACTION collect_sysinfo: FAILED"; warn "SysInfo collection finished with error"; };;
-    d|10) audit "MENU: backup traffic debug start"; run_backup_traffic_debug && audit "ACTION backup_traffic_debug: OK" || { audit "ACTION backup_traffic_debug: FAILED"; warn "Traffic debug finished with error"; };;
-    t|T) audit "MENU: transfer outputs start"; transfer_outputs && audit "ACTION transfer_outputs: OK" || { audit "ACTION transfer_outputs: FAILED"; warn "Transfer finished with error"; };;
-    q|0) audit "MENU: exit"; log "Bye!" "$GREEN"; exit 0;;
-    *)   warn "Invalid choice"; sleep 1;;
+  ui_select sel "What do you want to do?" "$LAST_MENU" "${MENU_ITEMS[@]}" || return 0
+  LAST_MENU=$sel
+  key=${MENU_ITEMS[$sel]%%|*}
+  case "$key" in
+    i) audit "MENU: install_agent start";  install_agent  && audit "ACTION install_agent: OK"   || { audit "ACTION install_agent: FAILED"; };;
+    u) audit "MENU: uninstall_agent start"; uninstall_agent && audit "ACTION uninstall_agent: OK" || { audit "ACTION uninstall_agent: FAILED"; };;
+    s) audit "MENU: check_services"; check_services;;
+    v) audit "MENU: check components"; check_components;;
+    a) audit "MENU: acropsh start"; run_acropsh && audit "ACTION acropsh: OK" || { audit "ACTION acropsh: FAILED"; };;
+    c) audit "MENU: cvt start"; run_cvt_tool && audit "ACTION cvt: OK" || { audit "ACTION cvt: FAILED"; };;
+    r) audit "MENU: collect sysinfo start"; collect_sysinfo && audit "ACTION collect_sysinfo: OK" || { audit "ACTION collect_sysinfo: FAILED"; };;
+    d) audit "MENU: backup traffic debug start"; run_backup_traffic_debug && audit "ACTION backup_traffic_debug: OK" || { audit "ACTION backup_traffic_debug: FAILED"; };;
+    t) audit "MENU: transfer outputs start"; transfer_outputs && audit "ACTION transfer_outputs: OK" || { audit "ACTION transfer_outputs: FAILED"; };;
+    k) audit "MENU: cleanup artifacts"; cleanup;;
+    h) audit "MENU: help"; show_help;;
+    q) audit "MENU: exit"; ui_outro "Bye! ${DIM}audit log: $OUT_DIR/audit.log${RESET}"; exit 0;;
   esac
 }
 
 ##############  FETCH HELPER  ##################
-# wget dengan fallback --no-check-certificate (self-signed di beberapa tenant)
+# wget with --no-check-certificate fallback (self-signed on some tenants)
 fetch_page() {
   local url=$1 out
   out=$(wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
   out=$(wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
   return 1
 }
+# 3.0.0: file variant so the fetch can run under run_bg (spinner)
+fetch_page_to() { fetch_page "$1" > "$2"; }
 
 ##############  DOWNLOAD HELPER  ##############
+_ui_human() { numfmt --to=iec "$1" 2>/dev/null || echo "${1}B"; }
+_ui_progress() {   # pct [width]
+  local p=$1 w=${2:-24} f a b
+  f=$(( p * w / 100 ))
+  printf -v a '%*s' "$f" ''; printf -v b '%*s' "$(( w - f ))" ''
+  printf '%s%s%s%s%s' "$CYAN" "${a// /$S_FULL}" "$GRAY" "${b// /$S_EMPTY}" "$RESET"
+}
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
-# 2.7.0: real progress bar — background curl/wget + poll size vs expected,
-# renders  % [####----] got/total (elapsed). Works even without numfmt.
+# 3.0.0: Vite-style progress line  ◒  label  ████████░░░░  45%  120M / 260M  12s
 download() {
-  local url=$1 dest=$2 expected got rc pid t0 pct filled bar gots tots
+  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0
   expected=$(curl -sIL --max-time 20 "$url" 2>/dev/null \
              | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r')
   if command -v curl >/dev/null 2>&1; then
@@ -450,161 +707,149 @@ download() {
     wget -q -O "$dest.tmp" "$url" & pid=$!
   fi
   t0=$SECONDS
+  ui_bar
+  ui_cursor_hide
   while kill -0 "$pid" 2>/dev/null; do
-    got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
-    if [[ ${expected:-0} -gt 0 ]]; then
-      pct=$(( got * 100 / expected )); (( pct > 100 )) && pct=100
-      filled=$(( pct / 5 ))
-      bar=$(printf '%*s' "$filled" '' | tr ' ' '#')$(printf '%*s' "$(( 20 - filled ))" '' | tr ' ' '-')
-      gots=$(numfmt --to=iec "$got" 2>/dev/null || echo "${got}B")
-      tots=$(numfmt --to=iec "$expected" 2>/dev/null || echo "${expected}B")
-      printf "\r\033[K  %3d%% [%s] %s / %s (%ds) " "$pct" "$bar" "$gots" "$tots" "$((SECONDS-t0))"
-    else
-      gots=$(numfmt --to=iec "$got" 2>/dev/null || echo "${got}B")
-      printf "\r\033[K  downloading ... %s (%ds) " "$gots" "$((SECONDS-t0))"
+    if (( UI_TTY )); then
+      got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
+      if [[ ${expected:-0} -gt 0 ]]; then
+        pct=$(( got * 100 / expected )); (( pct > 100 )) && pct=100
+        printf '\r\033[K%s%s%s  %s  %s %3d%%  %s%s / %s  %ds%s' "$MAGENTA" "${S_SPIN[i++ % ${#S_SPIN[@]}]}" "$RESET" \
+          "$label" "$(_ui_progress "$pct")" "$pct" "$DIM" "$(_ui_human "$got")" "$(_ui_human "$expected")" "$((SECONDS-t0))" "$RESET"
+      else
+        printf '\r\033[K%s%s%s  %s  %s%s  %ds%s' "$MAGENTA" "${S_SPIN[i++ % ${#S_SPIN[@]}]}" "$RESET" \
+          "$label" "$DIM" "$(_ui_human "$got")" "$((SECONDS-t0))" "$RESET"
+      fi
     fi
-    sleep 1
+    sleep 0.25
   done
   wait "$pid"; rc=$?
-  printf "\r\033[K"
+  (( UI_TTY )) && printf '\r\033[K'
+  ui_cursor_show
   got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
   if [[ $rc -ne 0 || ( ${expected:-0} -gt 0 && $got -ne $expected ) ]]; then
     rm -f "$dest.tmp"
+    printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
+      "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
     return 1
   fi
   mv -f "$dest.tmp" "$dest"
   chmod +x "$dest"
+  printf '%s%s%s  %s %s%s %s %ds%s\n' "$GREEN" "$S_DONE" "$RESET" "$label" "$DIM" "$(_ui_human "$got")" "$S_DOT" "$((SECONDS-t0))" "$RESET"
   return 0
 }
 
 ###############  INSTALL AGENT  ################
 install_agent() {
   local LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
-  # root copy in /var/log kept for sysadmins; primary copy in user dir
   { echo "[$(date '+%F %T')] install started on $(hostname)" >> "/var/log/acronis-install-$(hostname)-$(date +%F).log"; } 2>/dev/null || true
-  log_msg() { echo -e "[$(date '+%F %T')] $*" | tee -a "$LOG"; }
-
-  log_msg "=== Acronis Agent Installation Started ==="
+  # 3.0.0: log_msg writes the LOG only — the screen gets clack lines instead
+  # of raw "[date] ..." text duplicated next to every message
+  log_msg() { echo -e "[$(date '+%F %T')] $*" >> "$LOG"; }
+  log_msg "=== Acronis Agent Installation Started (mode $MODE) ==="
+  info "Install log: ${DIM}$LOG${RESET}"
 
   # 0. portal selection (2.8.0; 2.9.0 cli mode: ACRONIS_PORTAL / ACRONIS_RAIN)
   local DL RAIN=""
+  step 0 "Portal"
   if [[ $MODE == cli ]]; then
-    # ACRONIS_PORTAL: preset name index ("1" = Datacomm) or full download-base URL
     local p_in=${ACRONIS_PORTAL:-1}
     if [[ $p_in =~ ^[0-9]+$ ]] && (( p_in >= 1 && p_in <= ${#PORTALS[@]} )); then
       IFS='|' read -r _ DL RAIN <<< "${PORTALS[$((p_in-1))]}"
     elif [[ $p_in == *"://"* ]]; then
       DL=${p_in%/}
-      RAIN=${ACRONIS_RAIN%/}
+      RAIN=${ACRONIS_RAIN:-}; RAIN=${RAIN%/}   # 3.0.0: was unbound under set -u
     else
       error "ACRONIS_PORTAL must be a preset number (1) or a full URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
     fi
-    log_msg "Portal [cli]: $DL${RAIN:+ (reg: $RAIN)}"
-    audit "portal[cli]: $DL reg=${RAIN:-bin-default}"
+    info "Portal: $DL${RAIN:+ (reg: $RAIN)}"
   else
-  step 0 "Select portal"
-  echo "  Available portals:"
-  local p_i p_name
-  for p_i in "${!PORTALS[@]}"; do
-    p_name=${PORTALS[$p_i]%%|*}
-    printf "   %d) %s\n" "$((p_i+1))" "$p_name"
-  done
-  echo "   $(( ${#PORTALS[@]} + 1 )). Custom portal (enter URLs)"
-  local p_sel
-  read -rp "Portal number [1]: " p_sel
-  [[ -z $p_sel ]] && p_sel=1
-  if [[ $p_sel =~ ^[0-9]+$ ]] && (( p_sel >= 1 && p_sel <= ${#PORTALS[@]} )); then
-    IFS='|' read -r _ DL RAIN <<< "${PORTALS[$((p_sel-1))]}"
-    log_msg "Portal: $DL"
-    audit "portal: $DL"
-  elif [[ $p_sel == $(( ${#PORTALS[@]} + 1 )) ]]; then
-    read -rp "Download base URL (e.g. https://portal.example.com/download/u/baas/4.0): " DL
-    [[ -z $DL ]] && { error "URL required"; pause; return 1; }
-    DL=${DL%/}
-    read -rp "Registration server override -C (Enter = use .bin built-in): " RAIN
-    [[ -n $RAIN ]] && RAIN=${RAIN%/}
-    log_msg "Portal: $DL${RAIN:+ (reg: $RAIN)}"
-    audit "portal: custom $DL reg=${RAIN:-bin-default}"
-  else
-    error "Invalid selection"; pause; return 1
+    local -a popts=()
+    local p p_sel
+    for p in "${PORTALS[@]}"; do popts+=("|${p%%|*}|preset"); done
+    popts+=("|Custom portal|enter your own download base URL")
+    ui_select p_sel "Which portal?" 0 "${popts[@]}" || { warn "Install cancelled"; pause; return 1; }
+    if (( p_sel < ${#PORTALS[@]} )); then
+      IFS='|' read -r _ DL RAIN <<< "${PORTALS[$p_sel]}"
+    else
+      while :; do
+        ui_text DL "Download base URL" "" 1 "e.g. https://portal.example.com/download/u/baas/4.0" \
+          || { warn "Install cancelled"; pause; return 1; }
+        [[ $DL == http*://* ]] && break
+        warn "URL must start with http:// or https://"
+      done
+      ui_text RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" || RAIN=""
+      RAIN=${RAIN%/}
+    fi
   fi
-  fi
-  # strip trailing slash for consistent URL building
   DL=${DL%/}
+  log_msg "Portal: $DL${RAIN:+ (reg: $RAIN)}"
+  audit "portal[$MODE]: $DL reg=${RAIN:-bin-default}"
 
   # 1. choose version
-  step 1 "Fetch available versions from the portal"
-  log_msg "Fetching available versions ..."
-  local page
-  page=$(fetch_page "$DL/") || { error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; pause; return 1; }
-  mapfile -t vers < <(grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/)' <<<"$page" | sort -uV)
-  [[ ${#vers[@]} -eq 0 ]] && { error "No version found"; pause; return 1; }
+  step 1 "Version"
+  local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
+  run_bg "Fetching versions from $DL" fetch_page_to "$DL/" "$tmpf" \
+    || { error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; pause; return 1; }
+  page=$(<"$tmpf")
+  local -a vers=()
+  mapfile -t vers < <(grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/)' <<<"$page" | sort -uVr)
+  [[ ${#vers[@]} -eq 0 ]] && { error "No version found on $DL"; pause; return 1; }
 
   local DL_VERSION
   if [[ $MODE == cli ]]; then
-    # cli: ACRONIS_VERSION = exact version, or "latest" (default = highest)
-    local want=${ACRONIS_VERSION:-latest}
+    local want=${ACRONIS_VERSION:-latest} v
     if [[ $want == latest ]]; then
-      DL_VERSION=${vers[-1]}
+      DL_VERSION=${vers[0]}
     else
       DL_VERSION=""
-      local v
       for v in "${vers[@]}"; do [[ $v == "$want" ]] && DL_VERSION=$v; done
       [[ -z $DL_VERSION ]] && { error "Version $want not found on portal (available: ${vers[*]})"; log_msg "ERROR: version not found"; return 1; }
     fi
-    log_msg "Version [cli]: $DL_VERSION"
+    info "Version: $DL_VERSION"
   else
-  echo "Available versions:"
-  local i num
-  for i in "${!vers[@]}"; do echo "  $((i+1)). ${vers[$i]}"; done
-  while true; do
-    read -rp "Select version number: " num
-    [[ $num =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#vers[@]} )) && break
-    warn "Enter number between 1 and ${#vers[@]}"
-  done
-  DL_VERSION=${vers[$((num-1))]}
-  log_msg "User selected version: $DL_VERSION"
+    local -a vopts=()
+    local i num
+    for i in "${!vers[@]}"; do
+      if (( i == 0 )); then vopts+=("|${vers[$i]}|latest"); else vopts+=("|${vers[$i]}|"); fi
+    done
+    ui_select num "Which agent version?" 0 "${vopts[@]}" || { warn "Install cancelled"; pause; return 1; }
+    DL_VERSION=${vers[$num]}
   fi
+  log_msg "Version: $DL_VERSION"
 
   # 2. scan installer list
-  step 2 "Scan installer files"
+  step 2 "Installer files"
   local BASE_URL="$DL/$DL_VERSION"
-  log_msg "Scanning installers at $BASE_URL ..."
-  page=$(fetch_page "$BASE_URL/") || { error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; pause; return 1; }
+  run_bg "Scanning installers" fetch_page_to "$BASE_URL/" "$tmpf" \
+    || { error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; pause; return 1; }
+  page=$(<"$tmpf")
+  local -a installers=()
   mapfile -t installers < <(grep -oP 'href="\K[^\"]+\.(bin|exe|dmg|spk)(?=\")' <<<"$page" | sort -uV)
   [[ ${#installers[@]} -eq 0 ]] && { error "No installer found"; pause; return 1; }
 
   # 3. auto-select installer by OS architecture (2.4.3)
-  step 3 "Select installer file (auto-detected)"
+  step 3 "Architecture match"
   local arch; arch=$(uname -m)
-  local match="" matches=()
+  local match="" sel
+  local -a matches=() iopts=()
   case "$arch" in
-    x86_64|amd64) mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_x86_64\.bin$' || true) ;;
-    i[3-6]86|x86) mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_x86\.bin$'   || true) ;;
+    x86_64|amd64)  mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_x86_64\.bin$' || true) ;;
+    i[3-6]86|x86)  mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_x86\.bin$'    || true) ;;
     aarch64|arm64) mapfile -t matches < <(printf '%s\n' "${installers[@]}" | grep -iE 'ForLinux_arm64?\.bin$' || true) ;;
   esac
 
   if [[ ${#matches[@]} -eq 1 ]]; then
     match=${matches[0]}
     success "Auto-selected for $(uname -s) $arch: $match"
-    log_msg "Auto-selected installer for arch $arch: $match"
   elif [[ ${#matches[@]} -gt 1 ]]; then
     if [[ $MODE == cli ]]; then
       match=${matches[0]}
-      warn "Multiple installers for $arch — cli mode takes first: $match"
-      log_msg "Auto (cli, multiple): $match"
+      warn "Multiple installers for $arch — cli mode takes the first: $match"
     else
-    warn "Multiple Linux installers for $arch — pick one:"
-    local i
-    for i in "${!matches[@]}"; do echo "  $((i+1)). ${matches[$i]}"; done
-    local num
-    while true; do
-      read -rp "Select installer number: " num
-      [[ $num =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#matches[@]} )) && break
-      warn "Enter number between 1 and ${#matches[@]}"
-    done
-    match=${matches[$((num-1))]}
-    log_msg "User selected installer: $match"
+      for i in "${matches[@]}"; do iopts+=("|$i|"); done
+      ui_select sel "Several installers match $arch — pick one" 0 "${iopts[@]}" || { warn "Install cancelled"; pause; return 1; }
+      match=${matches[$sel]}
     fi
   else
     if [[ $MODE == cli ]]; then
@@ -612,60 +857,48 @@ install_agent() {
       log_msg "ERROR: no installer for arch $arch (cli)"
       return 1
     fi
-    # no arch match (unsupported arch / no Linux build) — manual fallback
-    warn "No automatic match for arch '$arch' — manual selection:"
-    echo ""
-    echo "Available installers (${#installers[@]} total):"
-    local i
-    for i in "${!installers[@]}"; do echo "  $((i+1)). ${installers[$i]}"; done
-    local keyword num filtered=()
-    read -rp "Enter filter keyword (or press Enter to show all): " keyword
-    filtered=("${installers[@]}")
-    if [[ -n "${keyword:-}" ]]; then
-      mapfile -t filtered < <(printf '%s\n' "${installers[@]}" | grep -i "$keyword" || true)
-      [[ ${#filtered[@]} -eq 0 ]] && { warn "No installer matches keyword '$keyword', showing all installers"; filtered=("${installers[@]}"); }
+    warn "No automatic match for arch '$arch' — manual selection (${#installers[@]} files)"
+    local keyword
+    local -a filtered=("${installers[@]}")
+    ui_text keyword "Filter keyword" "" 0 "Enter = show all" || keyword=""
+    if [[ -n $keyword ]]; then
+      mapfile -t filtered < <(printf '%s\n' "${installers[@]}" | grep -iF -- "$keyword" || true)
+      [[ ${#filtered[@]} -eq 0 ]] && { warn "Nothing matches '$keyword' — showing all"; filtered=("${installers[@]}"); }
     fi
-    echo ""
-    echo "Filtered installers (${#filtered[@]} found):"
-    for i in "${!filtered[@]}"; do echo "  $((i+1)). ${filtered[$i]}"; done
-    [[ ${#filtered[@]} -eq 0 ]] && { error "No installer available to select"; pause; return 1; }
-    while true; do
-      read -rp "Select installer number: " num
-      [[ $num =~ ^[0-9]+$ ]] && (( num >= 1 && num <= ${#filtered[@]} )) && break
-      warn "Enter number between 1 and ${#filtered[@]}"
-    done
-    match=${filtered[$((num-1))]}
-    log_msg "User selected installer (manual): $match"
+    for i in "${filtered[@]}"; do iopts+=("|$i|"); done
+    ui_select sel "Which installer?" 0 "${iopts[@]}" || { warn "Install cancelled"; pause; return 1; }
+    match=${filtered[$sel]}
   fi
+  log_msg "Installer: $match"
   local INSTALLER=$match
 
-  # 5. token (2.9.0 cli: ACRONIS_TOKEN)
+  # 4. token (2.9.0 cli: ACRONIS_TOKEN)
   step 4 "Registration token"
   local TOKEN
-  [[ -n $DL && $DL != https://cloudbackup.datacomm.co.id* ]] && \
+  [[ $DL != https://${PORTAL_HOST}* ]] && \
     info "Make sure the token was issued by THIS portal's console — tokens do not transfer between portals."
   if [[ $MODE == cli ]]; then
-    TOKEN=$ACRONIS_TOKEN
+    TOKEN=${ACRONIS_TOKEN:-}   # 3.0.0: was unbound under set -u
     [[ -z $TOKEN ]] && { error "ACRONIS_TOKEN required in cli mode"; log_msg "ERROR: no token"; return 1; }
+    info "Token: from ACRONIS_TOKEN (hidden)"
   else
-    read -rp "Registration Token: " TOKEN
-    [[ -z $TOKEN ]] && { error "Token required"; pause; return 1; }
+    # 3.0.0: masked input — the token was echoed on screen before
+    ui_password TOKEN "Registration token" 1 "input hidden ${S_DOT} paste and press Enter" \
+      || { warn "Install cancelled"; pause; return 1; }
   fi
   log_msg "Token accepted (hidden)"
 
-  # 6. path
-  local REAL_USER=${SUDO_USER:-$USER}
-  local REAL_HOME TMP BIN URL
-  REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
-  TMP=${TMP_DIR:-$REAL_HOME/acronis-installer}
+  # paths
+  local TMP BIN URL
+  TMP=${TMP_DIR:-$OUT_DIR}
   mkdir -p "$TMP"
   BIN=$TMP/$INSTALLER
   URL="$BASE_URL/$INSTALLER"
 
-  # 7. download (validated)
-  log_msg "Downloading installer to $BIN ..."
-  if download "$URL" "$BIN"; then
-    log_msg "Download completed ($(numfmt --to=iec "$(stat -c%s "$BIN")" 2>/dev/null || stat -c%s "$BIN") bytes)"
+  # download (validated)
+  log_msg "Downloading $URL -> $BIN"
+  if download "$URL" "$BIN" "Downloading $INSTALLER"; then
+    log_msg "Download completed ($(stat -c%s "$BIN") bytes)"
   else
     error "Download failed (network / 404 / size mismatch)"
     log_msg "Download failed"
@@ -673,151 +906,145 @@ install_agent() {
     return 1
   fi
 
-  # 7b. component selection (P2, v2.6.0) — from the .bin itself
-  #      manual mode skips it: the installer wizard shows its own checklist
-  step 5 "Select components (from installer)"
-  local comps=()
-  [[ $MODE != manual ]] && mapfile -t comps < <("$BIN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
-  local comp_arg=""
+  # 5. component selection (P2, v2.6.0) — from the .bin itself
+  #    manual mode skips it: the installer wizard shows its own checklist
+  step 5 "Components"
+  local -a comps=()
+  local comp_arg="" c
+  if [[ $MODE == manual ]]; then
+    ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
+  else
+    mapfile -t comps < <("$BIN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+  fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
-      # 2.9.0: ACRONIS_COMPONENT = exact component id (e.g. AgentForProxmox), empty = standard
       if [[ -n ${ACRONIS_COMPONENT:-} ]]; then
         local cfound=""
-        local c
         for c in "${comps[@]}"; do [[ $c == "$ACRONIS_COMPONENT" ]] && cfound=$c; done
         [[ -z $cfound ]] && { error "ACRONIS_COMPONENT '$ACRONIS_COMPONENT' not in installer (available: ${comps[*]})"; log_msg "ERROR: bad component"; return 1; }
         comp_arg="--id=$cfound"
-        log_msg "Component [cli]: $cfound"
+        info "Component: $cfound"
       else
-        log_msg "Component [cli]: standard (no --id)"
+        info "Component: standard agent"
       fi
     else
-    echo "  Available components in this installer:"
-    for i in "${!comps[@]}"; do printf "   %d) %s\n" "$((i+1))" "${comps[$i]}"; done
-    echo "  Enter = standard agent (BackupAndRecovery) — recommended for most hosts"
-    local cn
-    read -rp "Install component number [default: standard]: " cn
-    if [[ $cn =~ ^[0-9]+$ && $cn -ge 1 && $cn -le ${#comps[@]} ]]; then
-      comp_arg="--id=${comps[$((cn-1))]}"
-      log_msg "Selected component: ${comps[$((cn-1))]}"
-    else
-      log_msg "Standard agent install (no --id)"
+      local -a copts=("|Standard agent|BackupAndRecovery ${S_DOT} recommended")
+      for c in "${comps[@]}"; do copts+=("|$c|"); done
+      ui_select sel "Which component?" 0 "${copts[@]}" || { warn "Install cancelled"; pause; return 1; }
+      (( sel > 0 )) && comp_arg="--id=${comps[$((sel-1))]}"
     fi
-    fi
-  else
-    log_msg "components-list unavailable — standard agent install"
+    log_msg "Component: ${comp_arg:-standard}"
+  elif [[ $MODE != manual ]]; then
+    ui_line "${DIM}components-list unavailable — standard agent install${RESET}"
   fi
 
-  # 8. install — live output + heartbeat, rc ASLI
-  step 6 "Install (live output, APT phase may take 10-30 min)"
-  log_msg "Running installer ..."
+  # P3: optional verbose debug log (cli: ACRONIS_DEBUG=1)
+  local dbg dbg_arg=""
+  if [[ $MODE == cli ]]; then
+    [[ ${ACRONIS_DEBUG:-0} == 1 ]] && { dbg_arg="-d"; info "Installer debug log: on"; }
+  else
+    ui_confirm dbg "Enable installer verbose debug log?" n
+    [[ $dbg == y ]] && dbg_arg="-d"
+  fi
+  log_msg "Debug: ${dbg_arg:-off}"
+
+  # 6. install — live output + heartbeat, real rc
+  step 6 "Install"
   export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
 
   # P1 (v2.6.0): token goes into an options-file (mode 600) instead of the
   # command line — invisible in `ps` during the long install. Shredded after.
-  local OPTFILE="$TMP/.token-optfile"
+  # 3.0.0: umask restored right after (it leaked to the whole session and
+  # made every later report 600), file registered for the EXIT trap so a
+  # Ctrl-C mid-install no longer leaves the token on disk.
+  local OPTFILE="$TMP/.token-optfile" old_umask
+  old_umask=$(umask)
   umask 077
   { printf -- "--token=%s\n" "$TOKEN"
     [[ -n $RAIN ]] && printf -- "--rain=%s\n" "$RAIN"
   } > "$OPTFILE"
+  umask "$old_umask"
   chmod 600 "$OPTFILE"
+  CLEANUP_FILES+=("$OPTFILE")
+  unset TOKEN
 
   # P3 (v2.6.0): installer temp files stay in our dir, not /var/tmp
   local BIN_TMP="$TMP/installer-tmp"
   mkdir -p "$BIN_TMP"
 
-  # P3: optional verbose debug log (cli: ACRONIS_DEBUG=1)
-  local dbg; local dbg_arg=""
-  if [[ $MODE == cli ]]; then
-    [[ ${ACRONIS_DEBUG:-0} == 1 ]] && { dbg_arg="-d"; log_msg "Debug mode [cli]: on"; }
-  else
-    read -rp "Enable installer verbose debug log? [y/N] " dbg
-    [[ $dbg =~ ^[Yy]$ ]] && { dbg_arg="-d"; log_msg "Debug mode: on"; }
-  fi
-
-  info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-  # 2.9.1: manual mode drops -a so the installer's own TUI wizard shows
-  # (component checklist, F12 descriptions). Token still goes through the
-  # options-file so it never appears on the command line.
-  local AUTO=-a
+  local AUTO=-a wait_rc
   [[ $MODE == manual ]] && AUTO=""
-  # 2.9.2: manual mode needs a REAL terminal — piping through tee makes the
-  # installer's TUI wizard render degenerate (tiny dialog in a corner).
-  # Run it directly on the controlling tty; progress messages also off.
-  local wait_rc
+  # shellcheck disable=SC2086  # $AUTO/$comp_arg/$dbg_arg: empty = absent
   if [[ $MODE == manual ]]; then
+    # 2.9.2: manual mode needs a REAL terminal — the installer's TUI wizard
+    # renders degenerate through a pipe. Run it on the controlling tty.
+    info "Starting the Acronis setup wizard ..."
     "$BIN" $AUTO --options-file="$OPTFILE" --tmp-dir="$BIN_TMP" $comp_arg $dbg_arg
     wait_rc=$?
   else
-  # 2.9.11: restored the gui/cli launch line lost in the 2.9.2 manual-mode
-  # refactor — without it "$BIN" never ran; pid=$! captured the dead download
-  # pid and wait returned its stale exit 0 ("Installation completed" was fake).
-  "$BIN" $AUTO --options-file="$OPTFILE" --tmp-dir="$BIN_TMP" $comp_arg $dbg_arg > >(tee -a "$LOG") 2>&1 &
-  local pid=$! t0=$SECONDS
-  while kill -0 "$pid" 2>/dev/null; do
-    sleep 30
-    if kill -0 "$pid" 2>/dev/null; then
-      local el=$((SECONDS-t0))
-      info "installer running ... $((el/60))m$((el%60))s (APT phase can take 10-30 min)"
-    fi
-  done
-  wait "$pid"
-  wait_rc=$?
+    info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
+    "$BIN" $AUTO --options-file="$OPTFILE" --tmp-dir="$BIN_TMP" $comp_arg $dbg_arg > >(tee -a "$LOG" | ui_pipe) 2>&1 &
+    local pid=$! t0=$SECONDS last=$SECONDS el
+    # 3.0.0: poll every 1s (was sleep 30 → result came up to 30s late),
+    # heartbeat line still every 30s
+    while kill -0 "$pid" 2>/dev/null; do
+      sleep 1
+      if (( SECONDS - last >= 30 )) && kill -0 "$pid" 2>/dev/null; then
+        last=$SECONDS; el=$((SECONDS-t0))
+        _ui_sym "$MAGENTA" "${S_SPIN[0]}" "installer running ${DIM}$((el/60))m$((el%60))s (APT phase can take 10-30 min)${RESET}"
+      fi
+    done
+    wait "$pid"
+    wait_rc=$?
+    sleep 0.3   # let the output pipe drain before the verdict
   fi
   local rc=$wait_rc
 
   # token file no longer needed — shred it
-  command -v shred >/dev/null 2>&1 && shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"
+  if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
 
   if [[ $rc -eq 0 ]]; then
     success "Installation completed (exit 0)"
     log_msg "Installation completed successfully"
     sleep 5
     if systemctl is-active --quiet acronis_mms 2>/dev/null; then
-      success "service acronis_mms active"
+      success "acronis_mms is active"
       log_msg "acronis_mms active"
     else
-      warn "acronis_mms not active yet — check systemctl status acronis_mms (kernel module may need reboot)"
+      warn "acronis_mms not active yet — check: systemctl status acronis_mms (kernel module may need a reboot)"
       log_msg "WARN: acronis_mms not active after install"
     fi
   else
     error "Installation failed (exit $rc)"
+    ui_line "${DIM}log: $LOG${RESET}"
     log_msg "Installation failed (exit $rc)"
     pause
     return "$rc"
   fi
 
-  # 9. optional delete (cli: ACRONIS_KEEP_BIN=1 keeps, default deletes)
-  step 7 "Cleanup installer file"
-  local del
-  clean_bin() {
-    # 2.9.3: delete only the .bin + its tmp dir — NOT the whole folder.
-    # The folder also holds the install LOG + audit.log that log_msg is
-    # still writing to (tee died with "No such file or directory" when
-    # rm -rf $TMP removed them mid-write).
-    rm -f "$TMP"/CyberProtect*.bin
-    rm -rf "$TMP/installer-tmp"
-  }
+  # 7. optional delete (cli: ACRONIS_KEEP_BIN=1 keeps, default deletes)
+  step 7 "Cleanup"
+  local del=n
+  # 2.9.3: delete only the .bin + its tmp dir — NOT the whole folder (it
+  # holds the install LOG + audit.log). 3.0.0: only THIS installer, not
+  # every CyberProtect*.bin someone kept on purpose.
   if [[ $MODE == cli ]]; then
-    if [[ ${ACRONIS_KEEP_BIN:-0} == 1 ]]; then
-      log_msg "Installer kept at $TMP"
-    else
-      clean_bin
-      log_msg "Installer deleted [cli default]"
-    fi
+    [[ ${ACRONIS_KEEP_BIN:-0} == 1 ]] || del=y
   else
-    read -rp "Delete installer? [y/N] " del
-    if [[ $del =~ ^[Yy]$ ]]; then
-      clean_bin
-      log_msg "Installer deleted"
-    else
-      log_msg "Installer kept at $TMP"
-    fi
+    ui_confirm del "Delete the downloaded installer?" n
+  fi
+  if [[ $del == y ]]; then
+    rm -f "$BIN"; rm -rf "$BIN_TMP"
+    success "Installer deleted"
+    log_msg "Installer deleted"
+  else
+    info "Installer kept: ${DIM}$BIN${RESET}"
+    log_msg "Installer kept at $BIN"
   fi
 
   log_msg "=== Installation Finished ==="
-  pause
+  if [[ $MODE == gui ]]; then pause; else ui_outro "${GREEN}Done.${RESET} ${DIM}log: $LOG${RESET}"; fi
+  return 0
 }
 
 ##############  UNINSTALL  ####################
@@ -830,70 +1057,49 @@ uninstall_agent() {
     return 1
   fi
 
-  # --- 2.4.0: pre-uninstall service summary + TWO-STEP confirmation ---
-  echo
+  # 2.4.0: pre-uninstall service summary + TWO-STEP confirmation
   warn "This will remove the Acronis Cyber Protect Agent from this machine."
-  echo
   svc_table \
     aakore "Acronis Agent Core" \
     acronis_mms "Managed Machine Service" \
     acronis_schedule "Schedule Service" \
     acronis_kmod_service "Kernel Module Service"
-  # kmod oneshot service: inactive after build = normal
-  if ! systemctl is-active --quiet acronis_kmod_service 2>/dev/null; then
-    info "acronis_kmod_service inactive is NORMAL — it is a one-shot DKMS helper"
-    info "that builds the snapapi kernel module (e.g. after kernel update),"
-    info "then exits. The loaded module stays working — check: lsmod | grep snapapi"
-  fi
-  echo
-  local confirmed
-  read -rp "Type y to continue with uninstall [y/N]: " confirmed
-  [[ ! $confirmed =~ ^[Yy]$ ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled at step 1"; return 0; }
+  kmod_note
 
-  echo
+  local confirmed keep
+  ui_confirm confirmed "Continue with uninstall?" n
+  [[ $confirmed != y ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled at step 1"; pause; return 0; }
+
   warn "SECOND CONFIRMATION — this action is hard to reverse."
-  read -rp "Type UNINSTALL in uppercase to proceed: " confirmed
-  [[ $confirmed != "UNINSTALL" ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled at step 2"; return 0; }
+  ui_text confirmed "Type UNINSTALL to proceed" "" 0 "anything else cancels" || confirmed=""
+  [[ $confirmed != "UNINSTALL" ]] && { info "Uninstall cancelled."; audit "uninstall: cancelled at step 2"; pause; return 0; }
 
   audit "uninstall: confirmed (both steps), starting"
-  echo
-  local keep
-  read -rp "Keep config, logs & registration for reinstall? [y/N]: " keep
+  ui_confirm keep "Keep config, logs & registration for a reinstall?" n
   local purge_flags=("-a")
-  if [[ $keep =~ ^[Yy]$ ]]; then
+  if [[ $keep == y ]]; then
     purge_flags+=("--no-purge")
     info "Uninstall WITHOUT purge — /opt/acronis config, logs & registration kept."
   else
     info "Full purge — config, logs & registration will be removed too."
   fi
   audit "uninstall: purge flags: ${purge_flags[*]}"
-  warn "Starting uninstall..."
-  run_bg "Uninstalling" "$u" "${purge_flags[@]}"
+  run_bg "Uninstalling agent" "$u" "${purge_flags[@]}"
   local rc=$?
   audit "uninstall: uninstaller exit code $rc"
-  if [[ $rc -eq 0 ]]; then
-    success "Uninstall finished (exit 0)"
-  else
-    error "Uninstall failed (exit $rc)"
-  fi
   sleep 2
-  systemctl is-active --quiet acronis_mms 2>/dev/null \
-    && warn "acronis_mms still active — reboot may be required" \
-    || success "acronis_mms no longer active"
+  if systemctl is-active --quiet acronis_mms 2>/dev/null; then
+    warn "acronis_mms still active — a reboot may be required"
+  else
+    success "acronis_mms no longer active"
+  fi
   pause
   return "$rc"
 }
 
 ##############  COMPONENT CHECK  #############
-# 2.7.0: inventory of installed Acronis components — agent version from
-# installer.version, registered agents from the aakore registry XML
-# (AgentInfo DisplayName+Version entries), snapapi kernel module state.
+# 2.7.0: inventory of installed Acronis components
 check_components() {
-  echo
-  log "Installed Acronis Components" "$BOLD"
-  # 2.9.10: separator dropped — every saved line keeps snapapi + prompt on-screen
-
-  # agent version
   local vf=/opt/acronis/var/aakore/installer.version av="(not installed)"
   if [[ -r $vf ]]; then
     local maj min pat build
@@ -903,52 +1109,42 @@ check_components() {
     build=$(grep -oP 'BUILD_NUMBER=\K[0-9]+' "$vf" 2>/dev/null)
     [[ -n $maj ]] && av="$maj.$min.$pat (build $build)"
   fi
-  echo -e "  Agent version: ${BOLD}$av${RESET}"
+  ui_section "Agent version" "$av"
 
-  # registered agents from aakore registry XML
-  local regf=/usr/lib/Acronis/BackupAndRecoveryAgent.reg
+  local regf=/usr/lib/Acronis/BackupAndRecoveryAgent.reg nm vr
+  ui_section "Registered agents"
   if [[ -r $regf ]]; then
-    echo
-    echo -e "  ${BOLD}Registered agents:${RESET}"
     awk '
       /MachineManager\\AgentInfo\\/ { ai=1 }
       ai && /<name>DisplayName<\/name>/ { dn=1 }
       dn && /<value>/ { gsub(/.*<value>|<\/value>.*/,""); name=$0; dn=0 }
       ai && /<name>Version<\/name>/ { vn=1 }
       vn && /<value>/ { gsub(/.*<value>|<\/value>.*/,""); ver=$0; vn=0 }
-      name != "" && ver != "" {
-        printf "   \033[32m✓\033[0m %-32s %s\n", name, ver
-        name=""; ver=""; ai=0
-      }' "$regf" | head -20
+      name != "" && ver != "" { print name "\t" ver; name=""; ver=""; ai=0 }' "$regf" | head -20 |
+    while IFS=$'\t' read -r nm vr; do
+      printf '%s%s%s  %s%s%s %-32s %s%s%s\n' "$GRAY" "$S_BAR" "$RESET" "$GREEN" "$S_CHECK" "$RESET" "$nm" "$DIM" "$vr" "$RESET"
+    done
   else
-    echo -e "  No agent registry found (agent not installed)"
+    ui_line "${DIM}no agent registry found (agent not installed)${RESET}"
   fi
 
-  # feature directories (optional components present on disk)
-  # 2.9.10: one-line listing (was 7 lines + separators — pushed snapapi
-  # status and the pause prompt off-screen on short terminals)
-  echo -e "  ${BOLD}Feature dirs (/usr/lib/Acronis):${RESET}"
   local f flist=""
   for f in BackupAndRecoveryAgent BackupAndRecovery CPS Schedule CommandLineTool VirtualWare PyTools; do
-    if [[ -d /usr/lib/Acronis/$f ]]; then
-      flist+="${GREEN}✓${RESET}$f "
-    else
-      flist+="${RED}✗${RESET}$f "
-    fi
+    if [[ -d /usr/lib/Acronis/$f ]]; then flist+="${GREEN}${S_CHECK}${RESET} $f  "
+    else flist+="${RED}${S_CROSS}${RESET} ${DIM}$f${RESET}  "; fi
   done
-  echo -e "  $flist"
+  ui_section "Feature dirs" "/usr/lib/Acronis"
+  ui_line "$flist"
 
-  # snapapi kernel module
-  echo
-  echo -e "  ${BOLD}Kernel module (snapapi):${RESET}"
+  ui_section "Kernel module" "snapapi"
   if lsmod 2>/dev/null | grep -q snapapi; then
     local modver
     modver=$(modinfo snapapi26 2>/dev/null | awk -F': +' '/^version:/{print $2}')
-    echo -e "   ${GREEN}●${RESET} loaded in kernel${modver:+ (v$modver)}"
+    ui_line "${GREEN}${S_ON}${RESET} loaded in kernel${modver:+ ${DIM}v$modver${RESET}}"
   elif command -v dkms >/dev/null 2>&1 && dkms status 2>/dev/null | grep -qi snapapi; then
-    echo -e "   ${YELLOW}○${RESET} built via DKMS but not loaded — reboot may be needed"
+    ui_line "${YELLOW}${S_OFF}${RESET} built via DKMS but not loaded — a reboot may be needed"
   else
-    echo -e "   ${RED}✗${RESET} not loaded — check: lsmod | grep snapapi"
+    ui_line "${RED}${S_CROSS}${RESET} not loaded — check: lsmod | grep snapapi"
   fi
 
   audit "components checked"
@@ -956,212 +1152,179 @@ check_components() {
 }
 
 ##############  COLLECT SYSTEM INFO  ###########
-# Official Acronis KB: collecting a system report when the agent is NOT
-# installed or the machine is offline (Linux):
+# Official Acronis KB: system report (Linux)
 #   new agents (>= 11.8.177): /usr/lib/Acronis/BackupAndRecovery/systeminfo
 #     -> report lands in /var/lib/Acronis/sysinfo/
 #   old agents: acrocmd sysinfo --loc=/full_path_to_report/file_name
-# Takes a while depending on log size; "cannot be collected" errors on
-# individual logs are EXPECTED — the utility keeps collecting the rest.
 collect_sysinfo() {
   local SI_BIN=/usr/lib/Acronis/BackupAndRecovery/systeminfo
   local SI_DIR=/var/lib/Acronis/sysinfo
-  local out="$OUT_DIR"
-  local stamp report dest t0
+  local stamp report dest started rc
+  stamp=$(date +%Y%m%d_%H%M%S)
+  report="system_report_${stamp}"
 
-  log "Collect System Information" "$BOLD"
-  echo
-  info "Official Acronis system report (KB) - may take a while depending"
-  info "on log size. Errors about a specific log that 'cannot be collected'"
-  info "are expected - the utility keeps collecting other logs."
+  info "Official Acronis system report (KB) — may take a while depending on log size."
+  ui_line "${DIM}Errors about a log that 'cannot be collected' are expected — collection continues.${RESET}"
 
   # method 1: new agent systeminfo binary
   if [[ -x $SI_BIN ]]; then
-    stamp=$(date +%Y%m%d_%H%M%S)
-    report="system_report_${stamp}"
-    info "Method: systeminfo binary (agent >= 11.8.177)"
-    echo
-    t0=$SECONDS
-    # 2.9.14: FIX — outer ">/dev/null" on run_bg silenced the spinner too
-    # (redirect applies to the whole function incl. spinner's printf).
-    # Binary output is silenced INSIDE the wrapper; spinner stays visible.
-    run_bg "collecting system report" bash -c 'exec "$1" >/dev/null 2>&1' _ "$SI_BIN"
-    local rc=$?
-    # collect newest report file(s) from the official sysinfo dir
+    ui_line "${DIM}method: systeminfo binary (agent >= 11.8.177)${RESET}"
+    started=$(date +%s)
+    run_bg "Collecting system report" bash -c 'exec "$1" >/dev/null 2>&1' _ "$SI_BIN"
+    rc=$?
+    # 3.0.0: only accept a report created by THIS run — before, a failed run
+    # silently copied an old report and announced it as freshly collected
+    local f newest="" nt=0 ft
     if [[ -d $SI_DIR ]]; then
-      dest="$out/${report}"
-      mkdir -p "$dest"
-      local f newest="" nt=0
       for f in "$SI_DIR"/*; do
         [[ -e $f ]] || continue
-        if [[ $(stat -c%Y "$f" 2>/dev/null || echo 0) -gt $nt ]]; then
-          newest=$f nt=$(stat -c%Y "$f")
-        fi
+        ft=$(stat -c%Y "$f" 2>/dev/null || echo 0)
+        (( ft >= started - 1 && ft > nt )) && { newest=$f; nt=$ft; }
       done
-      if [[ -n $newest ]]; then
-        cp -f "$newest" "$dest/" && success "Report saved: $dest/$(basename "$newest")" \
-          || error "copy failed"
-      else
-        error "no report file found in $SI_DIR"
-      fi
-    else
-      error "sysinfo dir $SI_DIR not found"
     fi
-    info "Elapsed: $((SECONDS - t0))s"
+    if [[ -n $newest ]]; then
+      dest="$OUT_DIR/$report"
+      mkdir -p "$dest"
+      if cp -f "$newest" "$dest/"; then
+        success "Report saved: $dest/$(basename "$newest")"
+        pause; return 0
+      fi
+      error "copy failed"
+    else
+      error "No new report in $SI_DIR (systeminfo exit $rc)"
+    fi
     pause
-    return 0
+    return 1
   fi
 
   # method 2: old agents / acrocmd
   if command -v acrocmd >/dev/null 2>&1; then
-    local loc="$out/system_report_${stamp:-$(date +%Y%m%d_%H%M%S)}"
-    info "Method: acrocmd sysinfo (older agents)"
-    echo
-    t0=$SECONDS
-    # 2.9.14: FIX — spinner was silenced here too (outer >/dev/null)
-    run_bg "collecting system report" bash -c 'exec "$1" sysinfo --loc="$2" >/dev/null 2>&1' _ acrocmd "$loc"
-    local rc=$?
-    info "Elapsed: $((SECONDS - t0))s"
+    local loc="$OUT_DIR/$report"
+    ui_line "${DIM}method: acrocmd sysinfo (older agents)${RESET}"
+    run_bg "Collecting system report" bash -c 'exec "$1" sysinfo --loc="$2" >/dev/null 2>&1' _ acrocmd "$loc"
+    rc=$?
     if [[ -e $loc ]]; then
       success "Report saved: $loc"
     else
-      warn "Report file not found at $loc (exit $rc) - check the output above"
+      warn "Report file not found at $loc (exit $rc)"
+      (( rc == 0 )) && rc=1
     fi
     pause
-    return $rc
+    return "$rc"
   fi
 
   error "No collection method available:"
-  error "  - $SI_BIN missing (agent not installed or < 11.8.177)"
-  error "  - acrocmd not found in PATH"
+  ui_line "- $SI_BIN missing (agent not installed or < 11.8.177)"
+  ui_line "- acrocmd not found in PATH"
   pause
   return 1
 }
 
 ##############  TRANSFER OUTPUTS  #############
 # 2.9.15: ship all tool outputs (logs + sysinfo reports) to another host via
-# SCP. Files: cvt_*.log, acropsh_*.log, acropsh_*.zip, *-service_summary.html,
-# system_report_*/ + the root audit log. Acronis installer .bin files are NEVER included.
+# SCP as one tarball. Acronis installer .bin files are NEVER included.
 transfer_outputs() {
-  local host user path port tarball staging n files sz
-  log "Transfer Output Files" "$BOLD"
-  echo
+  local host user path port tarball staging n files sz pw rc
+  local -a list=()
   info "Sends tool logs + sysinfo reports to another host via SCP."
-  info "Installer .bin files are never included."
-  echo
+  ui_line "${DIM}Installer .bin files are never included.${RESET}"
 
-  # gather candidates (maxdepth 1 keeps it predictable; sysinfo dirs matched too)
-  # 2.9.18: *-service_summary.html = acropsh report (mkstemp names like
-  # tmpXXXX-service_summary.html) — previously missed by acropsh_*.log/zip.
-  # Legacy reports (v2.5.3- born in /tmp) are copied into OUT_DIR FIRST so
-  # they appear in the file list and ship too.
+  # 2.9.18: legacy acropsh reports (v2.5.3-, born in /tmp) copied in first
   find /tmp -maxdepth 1 -name '*-service_summary.html' -exec cp -f {} "$OUT_DIR"/ \; 2>/dev/null
   files=$(find "$OUT_DIR" -maxdepth 1 \
-    \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
-       -o -name 'backup_traffic_*.log' \
+    \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' \
+       -o -name 'backup_traffic_*.log' -o -name 'acronis-install-*.log' \
        -o -name '*-service_summary.html' -o -name 'system_report_*' \) -print 2>/dev/null | sort)
-  n=$(printf '%s\n' "$files" | grep -c . || true)
   if [[ -z $files ]]; then
     error "No output files found in $OUT_DIR"
-    error "Run the tools first (CVT / acropsh / Collect SysInfo)"
+    ui_line "${DIM}Run the tools first (CVT / acropsh / Collect sysinfo)${RESET}"
     pause
     return 1
   fi
-  info "Found $n item(s):"
-  printf '%s\n' "$files" | sed "s|$OUT_DIR/|  |" | head -15
-  (( $(printf '%s\n' "$files" | wc -l) > 15 )) && info "  ... (more omitted)"
-  echo
+  n=$(printf '%s\n' "$files" | grep -c .)
+  mapfile -t list < <(printf '%s\n' "$files" | sed "s|^$OUT_DIR/|${DIM}|; s|\$|${RESET}|" | head -12)
+  (( n > 12 )) && list+=("${DIM}... and $((n - 12)) more${RESET}")
+  ui_note "Found $n item(s)" "${list[@]}"
 
-  # ask destination
-  read -rp "Destination host (IP/FQDN): " host
-  [[ -z $host ]] && { warn "No host given - cancelled"; pause; return 1; }
-  read -rp "SSH user [root]: " user; user=${user:-root}
-  read -rp "SSH port [22]: " port; port=${port:-22}
-  read -rp "Destination directory [~/acronis-collected]: " path
-  path=${path:-~/acronis-collected}
+  ui_text host "Destination host (IP/FQDN)" "" 1 || { warn "Cancelled"; pause; return 1; }
+  ui_text user "SSH user" "root" || { warn "Cancelled"; pause; return 1; }
+  while :; do
+    ui_text port "SSH port" "22" || { warn "Cancelled"; pause; return 1; }
+    [[ $port =~ ^[0-9]+$ ]] && (( port >= 1 && port <= 65535 )) && break
+    warn "Port must be a number 1-65535"
+  done
+  # 3.0.0: default is RELATIVE (= remote user's home). The old default
+  # "~/acronis-collected" was tilde-expanded on THIS machine (/root/...),
+  # so non-root targets always fell back to /tmp.
+  ui_text path "Destination directory" "acronis-collected" 0 "relative paths land in the remote user's home" \
+    || { warn "Cancelled"; pause; return 1; }
+  path=${path#\~/}
 
   # stage one tarball (keeps names/timestamps, single scp round-trip)
-  staging=$(mktemp -d)
+  staging=$(mktemp -d); CLEANUP_FILES+=("$staging")
   tarball="acronis-outputs_$(hostname)_$(date +%Y%m%d_%H%M%S).tar.gz"
-  # build UNCOMPRESSED first (tar cannot append to .gz), add audit log, then gzip
   # shellcheck disable=SC2086  # word-splitting intended: one path per line
   tar -cf "$staging/bundle.tar" -C "$OUT_DIR" $(printf '%s\n' "$files" | xargs -n1 basename) 2>/dev/null
-  [[ -r $AUDIT_LOG ]] && tar -rf "$staging/bundle.tar" -C "$(dirname "$AUDIT_LOG")" "$(basename "$AUDIT_LOG")" 2>/dev/null || true
+  [[ -r $AUDIT_LOG ]] && tar -rf "$staging/bundle.tar" -C "$(dirname "$AUDIT_LOG")" "$(basename "$AUDIT_LOG")" 2>/dev/null
   gzip -c "$staging/bundle.tar" > "$staging/$tarball"
   rm -f "$staging/bundle.tar"
   sz=$(du -h "$staging/$tarball" | cut -f1)
-  info "Tarball: $tarball ($sz) - contents:"
-  tar -tzf "$staging/$tarball" | sed 's/^/  /' | head -20
-  echo
+  mapfile -t list < <(tar -tzf "$staging/$tarball" | head -12 | sed "s|^|${DIM}|; s|\$|${RESET}|")
+  ui_note "Tarball $tarball" "${list[@]}" "${DIM}size: $sz${RESET}"
 
-  # send
-  # 2.9.17: no sshpass package needed. Password auth uses OpenSSH's NATIVE
-  # SSH_ASKPASS mechanism: a tiny helper script prints the password from an
-  # env var (set in a subshell, so it exists only for this scp). Zero new
-  # packages, no restart, no argv leak (ps aux shows only scp's argv).
-  # setsid: detaches controlling tty so ssh always prefers askpass —
-  # required on OpenSSH < 8.4 (RHEL8) which lacks SSH_ASKPASS_REQUIRE=force.
-  info "Transferring to $user@$host:$port ..."
-  info "Leave password empty if you use SSH key authentication."
-  local pw
-  read -rs -p "Password for $user@$host (input hidden): " pw
-  echo
-  if [[ -n $pw ]]; then
-    # askpass helper: reads password from ACRONIS_XFER_PW env var only
-    local helper; helper=$(mktemp)
-    printf '#!/bin/sh\nprintf %%s "$ACRONIS_XFER_PW"\n' > "$helper"
-    chmod 700 "$helper"
-    ( # password lives ONLY in this subshell's env + the helper reads it
-      export SSH_ASKPASS="$helper" SSH_ASKPASS_REQUIRE=force \
-             ACRONIS_XFER_PW=$pw DISPLAY=:0
-      local rc path_ok
-      # pre-check 1: connectivity + auth
-      if ! setsid ssh -p "$port" -o StrictHostKeyChecking=accept-new \
-           -o ConnectTimeout=10 "$user@$host" true </dev/null >/dev/null 2>&1; then
-        warn "SSH connection test failed - check host/user/password"
-        rm -f "$helper"; unset ACRONIS_XFER_PW; exit 1
-      fi
-      # pre-check 2: destination dir — mkdir + writable? else /tmp fallback
-      setsid ssh -p "$port" -o StrictHostKeyChecking=accept-new \
-        "$user@$host" "mkdir -p '$path' 2>/dev/null; test -w '$path' \
-         || { mkdir -p /tmp/acronis-collected 2>/dev/null; chmod 777 /tmp/acronis-collected 2>/dev/null; }" \
-        </dev/null >/dev/null 2>&1
-      path_ok=$(setsid ssh -p "$port" -o StrictHostKeyChecking=accept-new \
-        "$user@$host" "test -w '$path' && echo OK || echo NO" </dev/null 2>/dev/null)
-      if [[ $path_ok != OK ]]; then
-        warn "Remote '$path' not writable for $user - using /tmp/acronis-collected"
-        path=/tmp/acronis-collected
-      fi
-      # upload (setsid → askpass even without SSH_ASKPASS_REQUIRE support)
-      run_bg "uploading $tarball" bash -c \
-        'exec setsid "$0" -P "$1" -o StrictHostKeyChecking=accept-new "$2" "$3:$4"' \
-        scp "$port" "$staging/$tarball" "$user@$host" "$path/"
-      rc=$?
-      unset ACRONIS_XFER_PW
-      rm -f "$helper"
-      xfer_report "$rc" "$user" "$host" "$path" "$tarball"
-      exit $rc )
-    rc=$?   # capture subshell exit (fallback path resolution + scp rc)
-  else
-    run_bg "uploading $tarball" bash -c \
-      'exec "$0" -P "$1" -o StrictHostKeyChecking=accept-new "$2" "$3:$4"' \
-      scp "$port" "$staging/$tarball" "$user@$host" "$path/"
+  ui_password pw "Password for $user@$host" 0 "leave empty to use SSH key authentication" || pw=""
+
+  # 2.9.17: no sshpass. Password auth uses OpenSSH's NATIVE SSH_ASKPASS: a
+  # tiny helper prints the password from an env var that only exists in
+  # this subshell. setsid detaches the tty so ssh prefers askpass (needed
+  # on OpenSSH < 8.4 without SSH_ASKPASS_REQUIRE=force).
+  # 3.0.0: key auth gets BatchMode=yes (no hidden passphrase/password
+  # prompt hanging behind the spinner) and the same mkdir pre-check.
+  (
+    local helper path_ok fb
+    local -a common=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10) pre=(env)
+    if [[ -n $pw ]]; then
+      helper=$(mktemp)
+      trap 'rm -f "$helper"' EXIT
+      printf '#!/bin/sh\nprintf %%s "$ACRONIS_XFER_PW"\n' > "$helper"
+      chmod 700 "$helper"
+      export SSH_ASKPASS="$helper" SSH_ASKPASS_REQUIRE=force ACRONIS_XFER_PW=$pw DISPLAY=${DISPLAY:-:0}
+      pre=(setsid)
+    else
+      common+=(-o BatchMode=yes)
+    fi
+    if ! "${pre[@]}" ssh -p "$port" "${common[@]}" "$user@$host" true </dev/null >/dev/null 2>&1; then
+      error "SSH connection to $user@$host:$port failed — check host / user / password / key"
+      exit 1
+    fi
+    success "Connected to $user@$host:$port"
+    path_ok=$("${pre[@]}" ssh -p "$port" "${common[@]}" "$user@$host" \
+      "mkdir -p -- '$path' 2>/dev/null; test -d '$path' && test -w '$path' && echo WRITABLE_OK" </dev/null 2>/dev/null)
+    if [[ $path_ok != *WRITABLE_OK* ]]; then
+      # 3.0.0: per-user fallback, mode 700 (was shared /tmp dir chmod 777)
+      fb="/tmp/acronis-collected-$user"
+      warn "Remote '$path' not writable for $user — using $fb"
+      "${pre[@]}" ssh -p "$port" "${common[@]}" "$user@$host" "mkdir -p -m 700 -- '$fb'" </dev/null >/dev/null 2>&1
+      path=$fb
+    fi
+    run_bg "Uploading $tarball ($sz)" "${pre[@]}" scp -q -P "$port" "${common[@]}" "$staging/$tarball" "$user@$host:$path/"
     rc=$?
     xfer_report "$rc" "$user" "$host" "$path" "$tarball"
-  fi
+    exit "$rc"
+  )
+  rc=$?
+  unset pw
   rm -rf "$staging"
   pause
-  return $rc
+  return "$rc"
 }
 
-# 2.9.17: single reporter — path fallback happens inside a subshell, so the
-# success line must be printed where the corrected $path is visible.
 xfer_report() {
   if [[ $1 -eq 0 ]]; then
     success "Transfer OK: $2@$3:$4/$5"
-    info "Extract on destination: tar -xzf $4/$5"
+    ui_line "${DIM}extract on destination: tar -xzf $4/$5${RESET}"
   else
-    error "scp failed (exit $1) - check host/user/password/key + reachability"
+    error "scp failed (exit $1) — check host/user/password/key + reachability"
   fi
 }
 
@@ -1171,12 +1334,7 @@ check_services() {
     acronis_mms "Managed Machine Service" \
     acronis_schedule "Schedule Service" \
     acronis_kmod_service "Kernel Module Service"
-  # kmod oneshot service: inactive after build = normal
-  if ! systemctl is-active --quiet acronis_kmod_service 2>/dev/null; then
-    info "acronis_kmod_service inactive is NORMAL — it is a one-shot DKMS helper"
-    info "that builds the snapapi kernel module (e.g. after kernel update),"
-    info "then exits. The loaded module stays working — check: lsmod | grep snapapi"
-  fi
+  kmod_note
   if systemctl is-active --quiet acronis_mms 2>/dev/null; then
     success "Agent is healthy"
   else
@@ -1188,45 +1346,42 @@ check_services() {
 ##############  BACKUP TRAFFIC DEBUG  ##########
 run_backup_traffic_debug() {
   local output_file="$OUT_DIR/backup_traffic_$(hostname)_$(date +%F).log"
-  local iface rx0 tx0 rx1 tx1 rate_rx rate_tx cum_rx cum_tx
-  local samples=0 idle=0 nconn=0
+  local iface rx0 tx0 rx1 tx1 rate_rx rate_tx cum_rx cum_tx line stopkey
+  local samples=0 idle=0 nconn=0 portal_ips verdict
   cum_rx=0; cum_tx=0
 
   iface=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'dev \K[^ ]+')
-  [[ -z $iface ]] && { error "No default route - cannot pick NIC"; pause; return 1; }
+  [[ -z $iface ]] && { error "No default route — cannot pick the NIC"; pause; return 1; }
 
-  echo ""
-  echo "=============================================="
-  info "Backup Traffic Debug - live RX/TX on NIC: $iface"
-  info "Output file: $output_file"
-  echo "=============================================="
-  echo ""
+  info "Live RX/TX on NIC ${BOLD}$iface${RESET}"
+  ui_line "${DIM}log: $output_file${RESET}"
 
-  # -- Phase 1: agent-to-cloud connection snapshot
+  # phase 1: agent-to-cloud connection snapshot
+  ui_section "Agent-to-cloud connections" "ss -tunp"
   {
-  echo "=== Agent-to-cloud connections (ss -tunp) ==="
-  ss -tunp 2>/dev/null | awk 'NR==1 || /cloudbackup|:8443|:443|:7793|mms|acronis/'
-  } | tee "$output_file"
+    echo "=== Agent-to-cloud connections (ss -tunp) ==="
+    ss -tunp 2>/dev/null | awk 'NR==1 || /cloudbackup|:8443|:443|:7793|mms|acronis/'
+  } > "$output_file"
+  tail -n +2 "$output_file" | ui_pipe
   nconn=$(ss -t state established 2>/dev/null | grep -cE ':(8443|443|7793)' || true)
-  echo "" | tee -a "$output_file"
+  portal_ips=$(getent hosts "$PORTAL_HOST" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
 
-  local portal_ips
-  portal_ips=$(getent hosts cloudbackup.datacomm.co.id 2>/dev/null | awk '{print $1}' | sort -u)
-
-  # -- Phase 2: live rate monitor, 2s sampling, press q to stop
-  echo "Live traffic sampling (every 2s) - press 'q' to stop and get the verdict"
-  echo ""
-  read -r rx0 tx0 _ < <(awk -v i="$iface" '$1==i":" {print $2, $10}' /proc/net/dev)
+  # phase 2: live rate monitor, 2s sampling, q to stop
+  ui_section "Live traffic" "every 2s ${S_DOT} press q to stop"
+  echo "" >> "$output_file"
+  read -r rx0 tx0 < <(awk -v i="$iface" '{sub(/^ +/,"")} $1==i":" {print $2, $10}' /proc/net/dev)
   sleep 2
   while :; do
-    read -r rx1 tx1 _ < <(awk -v i="$iface" '$1==i":" {print $2, $10}' /proc/net/dev)
+    read -r rx1 tx1 < <(awk -v i="$iface" '{sub(/^ +/,"")} $1==i":" {print $2, $10}' /proc/net/dev)
     rate_rx=$(( (rx1 - rx0) / 2 / 1024 ))
     rate_tx=$(( (tx1 - tx0) / 2 / 1024 ))
     cum_rx=$((cum_rx + (rx1 - rx0)))
     cum_tx=$((cum_tx + (tx1 - tx0)))
     samples=$((samples + 1))
-    printf "%(%H:%M:%S)T  RX: %6d KB/s   TX: %6d KB/s   (total RX %s MB / TX %s MB)\n" -1 "$rate_rx" "$rate_tx" \
-      "$(awk -v b="$cum_rx" 'BEGIN{printf "%.1f", b/1048576}')" "$(awk -v b="$cum_tx" 'BEGIN{printf "%.1f", b/1048576}')" | tee -a "$output_file"
+    printf -v line '%(%H:%M:%S)T  RX %6d KB/s  TX %6d KB/s  (total RX %s MB / TX %s MB)' -1 "$rate_rx" "$rate_tx" \
+      "$(awk -v b="$cum_rx" 'BEGIN{printf "%.1f", b/1048576}')" "$(awk -v b="$cum_tx" 'BEGIN{printf "%.1f", b/1048576}')"
+    echo "$line" >> "$output_file"
+    ui_line "$line"
     if read -rsn1 -t 2 stopkey 2>/dev/null; then
       [[ ${stopkey,,} == "q" ]] && break
     fi
@@ -1235,24 +1390,25 @@ run_backup_traffic_debug() {
     rx0=$rx1; tx0=$tx1
   done
 
-  # -- Phase 3: verdict
-  {
-  echo ""
-  echo "=== Verdict ==="
+  # phase 3: verdict
   if   (( nconn == 0 )); then
-    echo "NO agent-to-cloud connection found (ports 443/8443/7793). Backup cannot upload - check network/firewall or agent registration."
+    verdict="NO agent-to-cloud connection found (ports 443/8443/7793). Backup cannot upload - check network/firewall or agent registration."
+    error "$verdict"
   elif (( idle >= 3 )); then
-    echo "Connection present but NO traffic for $idle consecutive samples. Upload stalled - likely cloud-side or agent pipeline issue (not local network)."
+    verdict="Connection present but NO traffic for $idle consecutive samples. Upload stalled - likely cloud-side or agent pipeline issue (not local network)."
+    warn "$verdict"
   else
-    echo "Traffic flowing and connection present - network healthy. If portal progress is stuck, cause is elsewhere (plan/portal side)."
+    verdict="Traffic flowing and connection present - network healthy. If portal progress is stuck, cause is elsewhere (plan/portal side)."
+    success "$verdict"
   fi
-  echo "Portal IPs: ${portal_ips:-unresolved}"
-  echo "Samples: $samples"
-  } | tee -a "$output_file"
-
-  echo ""
-  info "Log file saved at: $output_file"
-  echo ""
+  {
+    echo ""
+    echo "=== Verdict ==="
+    echo "$verdict"
+    echo "Portal IPs: ${portal_ips:-unresolved}"
+    echo "Samples: $samples"
+  } >> "$output_file"
+  ui_line "${DIM}portal IPs: ${portal_ips:-unresolved} ${S_DOT} samples: $samples ${S_DOT} log: $output_file${RESET}"
   pause
   return 0
 }
@@ -1261,8 +1417,7 @@ run_backup_traffic_debug() {
 run_cvt_tool() {
   local output_file="$OUT_DIR/cvt_$(hostname)_$(date +%F).log"
 
-  info "Downloading CVT..."
-  if ! download "https://dl.acronis.com/u/support/KB/Linux64.zip" "$OUT_DIR/Linux64.zip"; then
+  if ! download "https://dl.acronis.com/u/support/KB/Linux64.zip" "$OUT_DIR/Linux64.zip" "Downloading CVT"; then
     error "CVT download failed (network?)"
     pause
     return 1
@@ -1272,59 +1427,44 @@ run_cvt_tool() {
   unzip -q -o "$OUT_DIR/Linux64.zip" -d "$OUT_DIR/cvt_tool" || { error "unzip failed"; pause; return 1; }
   chmod +x "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe"
 
-  echo ""
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  info "Output file will be saved to: $output_file"
-  echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-  echo ""
-
-  echo "Enter your ${BOLD}Acronis portal${RESET} credentials (cloudbackup.datacomm.co.id)"
-  echo ""
+  info "Enter your ${BOLD}Acronis portal${RESET} credentials ($PORTAL_HOST)"
   local LOGIN PASSWORD
-  read -rp "Portal login: " LOGIN
-  # 2.2.1: the packed CVT binary re-enables tty echo on its own prompt,
-  # so stty -echo cannot hide it. Instead bash reads the password hidden
-  # (read -s: no echo, nothing in history) and pipes it to CVT stdin.
-  read -rs -p "Password: " PASSWORD
-  echo
-  # 2.10.2: 2FA support. Old pipe (printf | binary) closed stdin after the
-  # password line -> when the portal has 2FA enabled the binary asks for the
-  # OTP code, hits EOF and hangs forever. FIFO relay keeps stdin open:
-  # password goes in first, then live keystrokes (OTP) are relayed to the
-  # binary until it exits. Writer reads /dev/tty explicitly: background jobs
-  # get stdin=/dev/null otherwise (non-interactive shell) -> instant EOF.
-  # binary until it exits. rc = [0] (binary, previously [1] mid-pipeline).
+  ui_text LOGIN "Portal login" "" 1 || { warn "Cancelled"; pause; return 1; }
+  # 2.2.1: the packed CVT binary re-enables tty echo on its own prompt —
+  # bash reads the password hidden and feeds it to CVT's stdin instead.
+  ui_password PASSWORD "Password" 1 "input hidden" || { warn "Cancelled"; pause; return 1; }
+
+  # 2.10.2: 2FA support — FIFO relay keeps stdin open: password first, then
+  # live keystrokes (OTP) relayed until the binary exits. Writer reads
+  # /dev/tty explicitly (background jobs get stdin=/dev/null).
+  # Output is NOT piped through ui_pipe: its OTP prompt has no newline and
+  # would stay invisible in a line-buffered filter.
+  ui_section "CVT output" "log: $output_file"
   local fifo="$OUT_DIR/.cvt_in.$$"
-  rm -f "$fifo"; mkfifo "$fifo"
+  rm -f "$fifo"; mkfifo -m 600 "$fifo"; CLEANUP_FILES+=("$fifo")
   { printf '%s\n' "$PASSWORD"; exec cat; } < /dev/tty > "$fifo" &
   local writer_pid=$!
-  timeout 300 "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe" -u="$LOGIN" -h=cloudbackup.datacomm.co.id < "$fifo" 2>&1 | tee "$output_file"
+  timeout 300 "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe" -u="$LOGIN" -h="$PORTAL_HOST" < "$fifo" 2>&1 | tee "$output_file"
   local rc=${PIPESTATUS[0]}
   kill "$writer_pid" 2>/dev/null
   rm -f "$fifo"
   unset PASSWORD
 
-  # 2.10.3: CVT exits non-zero (observed: 6) when 2FA is enabled and the
-  # machine has no cloud auth certificate (issued during first backup run;
-  # KB 47678: "When using 2FA, the speed test only works if the Agent is
-  # installed"). Port checks still all passed in that case. Detect the
-  # tool's own banner in the captured log and report it accurately
-  # instead of a misleading "CVT failed".
+  # 2.10.3: CVT exits non-zero (6) when 2FA is enabled and the machine has no
+  # cloud auth certificate yet (KB 47678) — port checks still passed.
   if grep -q 'No speed test done' "$output_file" 2>/dev/null; then
-    success "CVT finished: all port checks passed"
-    warn  "Speed test skipped by design: 2FA enabled and this machine has no cloud certificate yet (KB 47678)"
-    info  "Speed test will run normally after the first backup (certs are issued during backups)"
+    success "All port checks passed"
+    warn "Speed test skipped by design: 2FA enabled and no cloud certificate yet (KB 47678)"
+    ui_line "${DIM}The speed test runs normally after the first backup (certs are issued during backups)${RESET}"
     rc=0
   fi
 
-  echo ""
   if [[ $rc -eq 0 ]]; then
     success "CVT finished"
   else
     error "CVT failed (exit $rc)"
   fi
-  info "Log file saved at: $output_file"
-  echo ""
+  ui_line "${DIM}log: $output_file${RESET}"
   pause
   return "$rc"
 }
@@ -1333,25 +1473,26 @@ run_cvt_tool() {
 run_acropsh() {
   # Official source (KB 67276). SharePoint rejects anonymous direct downloads
   # with 401 unless the share page was visited first (session cookie).
-  # 2.3.0: two-step download — browse page first to collect the cookie, then fetch.
   local acropsh_url='https://acronis.sharepoint.com/:u:/s/SupportShareExternal/SAT/EZdG6C6SzMZFiSbypQmTi6kB48MuOQxqfG8JoIvxw4dhnQ?e=zyelOA'
   local share_ua='Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0'
-  local cookiejar; cookiejar=$(mktemp)
+  local cookiejar; cookiejar=$(mktemp); CLEANUP_FILES+=("$cookiejar")
   local zip_file="$OUT_DIR/acropsh_$(date +%s).zip"
   local extract_dir="$OUT_DIR/acropsh_x_$(date +%s)"
+  local downloaded=1 code
 
-  info "Downloading acropsh (2-step SharePoint auth)..."
-  # step 1: visit the share page to obtain the session cookie
-  curl -sL --max-time 60 -A "$share_ua" -c "$cookiejar" -o /dev/null \
-        "$acropsh_url" 2>/dev/null
-  # step 2: actual download, reusing the cookie
-  local code
-  code=$(curl -sL --max-time 180 -A "$share_ua" -b "$cookiejar" \
-        -o "$zip_file" -w '%{http_code}' "$acropsh_url&download=1" 2>/dev/null || echo 000)
+  command -v python3 >/dev/null 2>&1 || { error "python3 not found — acropsh needs Python 3"; pause; return 1; }
+
+  # 2.3.0: two-step download — visit page for cookie, then fetch with it
+  run_bg "Downloading acropsh" bash -c '
+    curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null
+    code=$(curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w "%{http_code}" "$1&download=1" 2>/dev/null || echo 000)
+    [ "$code" = 200 ]' _ "$acropsh_url" "$share_ua" "$cookiejar" "$zip_file"
+  code=$?
   rm -f "$cookiejar"
 
-  if [[ $code != 200 ]]; then
+  if [[ $code -ne 0 ]]; then
     rm -f "$zip_file"
+    downloaded=0
     if [[ -f "$OUT_DIR/acropsh.zip" ]]; then
       zip_file="$OUT_DIR/acropsh.zip"
       info "Using $OUT_DIR/acropsh.zip (manual download)"
@@ -1359,83 +1500,71 @@ run_acropsh() {
       zip_file=/tmp/acropsh.zip
       info "Using /tmp/acropsh.zip (manual download, legacy path)"
     else
-      error "Download failed (HTTP $code — link requires auth / expired)"
-      info "Workaround: download manually via browser, save as $OUT_DIR/acropsh.zip, then rerun this menu item."
+      error "Download failed (SharePoint link requires auth / expired)"
+      ui_line "${DIM}Workaround: download it in a browser, save as $OUT_DIR/acropsh.zip, rerun this item.${RESET}"
       pause
       return 1
     fi
   fi
 
-  if ! file "$zip_file" | grep -q "Zip archive"; then
-    error "Downloaded file is not a valid ZIP"
-    rm -f "$zip_file"
+  check_and_install_unzip || { pause; return 1; }
+  # 3.0.0: validate with unzip itself (`file` is missing on minimal images)
+  if ! unzip -tq "$zip_file" >/dev/null 2>&1; then
+    error "$(basename "$zip_file") is not a valid ZIP"
+    (( downloaded )) && rm -f "$zip_file"
     pause
     return 1
   fi
 
-  check_and_install_unzip || { pause; return 1; }
-
   rm -rf "$extract_dir"
   mkdir -p "$extract_dir"
-  if ! unzip -q "$zip_file" -d "$extract_dir" 2>&1; then
+  if ! unzip -q "$zip_file" -d "$extract_dir" 2>/dev/null; then
     error "Failed to extract ZIP"
-    rm -rf "$zip_file" "$extract_dir"
+    (( downloaded )) && rm -f "$zip_file"
+    rm -rf "$extract_dir"
     pause
     return 1
   fi
 
   local target_dir
   target_dir=$(find "$extract_dir" -name "linux_installation_healthcheck" -type d 2>/dev/null | head -n1)
-
   if [[ -z $target_dir ]]; then
     if [[ -f "$extract_dir/linuxAgentChecks.py" ]]; then
       target_dir="$extract_dir"
     else
       error "Unexpected folder structure. Extract contents:"
-      find "$extract_dir" -type f | head -10
+      find "$extract_dir" -type f | head -10 | ui_pipe
       rm -rf "$extract_dir"
       pause
       return 1
     fi
   fi
 
-  info "Running acropsh from: $target_dir"
-  cd "$target_dir" || { error "Cannot cd to $target_dir"; pause; return 1; }
-
-  # 2.5.3: Python tempfile defaults to /tmp — point TMPDIR at OUT_DIR so
-  # the HTML report is born inside ~/acronis-installer, no mv needed later
-  export TMPDIR="$OUT_DIR"
+  ui_section "acropsh output" "$target_dir"
+  # 2.5.3: TMPDIR=OUT_DIR so the HTML report is born inside ~/acronis-installer.
+  # 3.0.0: scoped to the python process + subshell cd (was a global export
+  # that redirected every later mktemp of the session)
   local rc=1
-  if [[ -f "main.py" ]]; then
-    python3 main.py; rc=$?
-  elif [[ -f "linuxAgentChecks.py" ]]; then
-    python3 linuxAgentChecks.py; rc=$?
+  if [[ -f "$target_dir/main.py" ]]; then
+    ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 main.py ); rc=$?
+  elif [[ -f "$target_dir/linuxAgentChecks.py" ]]; then
+    ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 linuxAgentChecks.py ); rc=$?
   else
     error "No main.py or linuxAgentChecks.py found"
-    ls -la
   fi
-  cd - >/dev/null
 
-  # 2.3.1: acropsh writes its HTML report via tempfile.NamedTemporaryFile
-  # (mkstemp) → mode 600 owned by root, unreadable over SFTP by normal users.
-  # Make the newest service_summary report world-readable so it can be
-  # fetched without root.
+  # 2.3.1: report is created 600 root-owned (mkstemp) — make it readable
   local report
-  # 2.5.3: TMPDIR=OUT_DIR means new reports are born in OUT_DIR already;
-  # /tmp scan kept only for legacy reports from older tool versions
   report=$(ls -t "$OUT_DIR"/*-service_summary.html 2>/dev/null | head -n1)
   [[ -z $report ]] && report=$(ls -t /tmp/*-service_summary.html 2>/dev/null | head -n1)
   if [[ -n $report ]]; then
-    # 2.5.1: move into ~/acronis-installer and hand ownership to the real user
-    local ru=${SUDO_USER:-$USER}
+    local ru=${SUDO_USER:-${USER:-root}}
     local moved="$report"
     [[ $report == "$OUT_DIR"/* ]] || { moved="$OUT_DIR/$(basename "$report")"; mv -f "$report" "$moved"; }
     chmod 644 "$moved"
     getent passwd "$ru" >/dev/null 2>&1 && chown "$ru:" "$moved" 2>/dev/null
     info "Report (fetchable via SFTP): $moved"
     audit "acropsh report: $moved"
-  else
-    report="$OUT_DIR"
   fi
 
   if [[ $rc -eq 0 ]]; then
@@ -1444,7 +1573,10 @@ run_acropsh() {
     error "acropsh failed with exit code $rc"
   fi
 
-  rm -rf "$zip_file" "$extract_dir"
+  # 3.0.0: keep a manually provided acropsh.zip — it used to be deleted
+  # after every run, forcing a new browser download each time
+  (( downloaded )) && rm -f "$zip_file"
+  rm -rf "$extract_dir"
   pause
   return "$rc"
 }
@@ -1452,108 +1584,85 @@ run_acropsh() {
 ##############  HELP  #######################
 show_help() {
   clear
-  # 2.9.9: pure-ASCII help header (emoji width broke box alignment)
-  draw_box \
-    'Acronis AIO Tools - Help' \
-    "$VERSION • press any key in menu to return"
-  echo
-  cat <<HELP
-${BOLD}[1] Install Agent${RESET} (i)
-   Guided install, multi-portal. Modes (ACRONIS_MODE):
-   gui (default, unattended -a install), manual (guided download then
-   Acronis' own interactive setup wizard — component checklist, F12),
-   cli (headless automation via ACRONIS_* env vars, exit codes for
-   CI/Ansible). See README for the full variable table. Pick the portal first (Datacomm
-   preset, or a custom one with your own download base URL and optional
-   registration-server override -C). The tool then fetches the version
-   list from that portal, auto-selects the installer for your OS
-   architecture, asks for the registration token (kept in a mode-600
-   options-file — never visible in ps; the -C override also goes there),
-   lets you pick optional components (MySQL/Oracle/Proxmox/PCS agents),
-   then installs with live output + 30s heartbeat. Optional verbose
-   debug log. Log + downloaded installer: ~/acronis-installer/
-
-${BOLD}[2] Uninstall Agent${RESET} (u)
-   Two-step confirmation (y/N, then type UNINSTALL) after showing a
-   service summary table. Uses Acronis' own uninstaller.
-
-${BOLD}[3] Check Services${RESET} (s)
-   Colored status table for aakore / acronis_mms / acronis_schedule /
-   acronis_kmod_service + overall health verdict.
-
-${BOLD}[4] acropsh Tool${RESET} (a)
-   Downloads and runs the official Acronis Linux health-check
-   (linux_installation_healthcheck). Report lands in
-   ~/acronis-installer/ (chmod 644, owned by you)
-
-${BOLD}[5] CVT Tool${RESET} (c)
-   MSP Port Checker — verifies required ports to
-   cloudbackup.datacomm.co.id. Password input is hidden (never echoed).
-   Log: ~/acronis-installer/cvt_<hostname>_<date>.log
-
-${BOLD}[6] Clean Artifacts${RESET} (k)
-   Removes leftover files this tool created: CVT logs/zips, acropsh
-   archives, port-checker download and kept .bin installers — from both
-   ~/acronis-installer/ and legacy /tmp. Nothing else is touched.
-
-${BOLD}[8] Check Components${RESET} (v)
-   Inventory of installed Acronis components: agent version, registered
-   agents with versions, feature directories, and snapapi kernel module
-   state — useful to verify what an install actually put on the machine.
-
-${BOLD}[7] Help${RESET} (h)
-   This page.
-
-${BOLD}[0] Exit${RESET} (q)
-   Quit to the shell.
-
-${BOLD}Audit trail:${RESET} every action is logged to
-   ~/acronis-installer/audit.log (+ /var/log copy for root)
-
-${BOLD}Need help?${RESET}
-   Having trouble using this tool? Contact:
-   ${CYAN}ipunk.prasetyo@datacomm.co.id${RESET}
-   ${CYAN}cloudoperation.engineer@datacomm.co.id${RESET}
-HELP
+  ui_intro "HELP" "Acronis Agent Tools v$VERSION"
+  ui_note "${YELLOW}i${RESET}${BOLD}  Install agent" \
+    "Guided, multi-portal. Pick the portal (Datacomm preset or a custom download" \
+    "base URL + optional -C registration server), the version and the installer" \
+    "(auto-matched to the CPU architecture), enter the token (kept in a mode-600" \
+    "options-file, never visible in ps), pick an optional component, then install" \
+    "with live output. Modes via ACRONIS_MODE: gui (default), manual (Acronis' own" \
+    "wizard), cli (headless, ACRONIS_* env vars — see README)."
+  ui_note "${YELLOW}u${RESET}${BOLD}  Uninstall agent" \
+    "Service summary, then two-step confirmation (yes, then type UNINSTALL)." \
+    "Optionally keeps config, logs & registration for a reinstall."
+  ui_note "${YELLOW}s${RESET}${BOLD}  Check services" \
+    "aakore / acronis_mms / acronis_schedule / acronis_kmod_service + verdict."
+  ui_note "${YELLOW}v${RESET}${BOLD}  Check components" \
+    "Agent version, registered agents, feature dirs, snapapi kernel module."
+  ui_note "${YELLOW}a${RESET}${BOLD}  acropsh health check" \
+    "Official Acronis Linux health check. Report lands in ~/acronis-installer/." \
+    "If the SharePoint download fails, save acropsh.zip there manually."
+  ui_note "${YELLOW}c${RESET}${BOLD}  CVT port checker" \
+    "MSP port checker against $PORTAL_HOST. Password input is hidden; 2FA OTP" \
+    "prompts are relayed. Log: ~/acronis-installer/cvt_<host>_<date>.log"
+  ui_note "${YELLOW}r${RESET}${BOLD}  Collect sysinfo" \
+    "Official system report (systeminfo binary, acrocmd fallback) copied to" \
+    "~/acronis-installer/system_report_<timestamp>/"
+  ui_note "${YELLOW}d${RESET}${BOLD}  Backup traffic debug" \
+    "Agent-to-cloud connections + live RX/TX on the default NIC; press q for a" \
+    "verdict (no connection / stalled upload / network healthy)."
+  ui_note "${YELLOW}t${RESET}${BOLD}  Transfer outputs" \
+    "Bundles logs + reports into one tarball and sends it via SCP (password or" \
+    "SSH key). Installer .bin files are never included."
+  ui_note "${YELLOW}k${RESET}${BOLD}  Clean artifacts" \
+    "Removes leftover files of this tool (CVT/acropsh downloads, logs, kept .bin)" \
+    "from ~/acronis-installer/ and legacy /tmp. Nothing else is touched."
+  ui_note "Keys" \
+    "up/down or j/k move ${S_DOT} enter select ${S_DOT} letter = shortcut ${S_DOT} esc cancel" \
+    "ACRONIS_ASCII=1 for plain ASCII symbols ${S_DOT} NO_COLOR=1 for no colours"
+  ui_note "Audit trail" "~/acronis-installer/audit.log (+ $AUDIT_LOG)"
+  ui_note "Need help?" \
+    "${CYAN}ipunk.prasetyo@datacomm.co.id${RESET}" \
+    "${CYAN}cloudoperation.engineer@datacomm.co.id${RESET}"
   pause
 }
+
 ##############  CLEANUP  ######################
 cleanup() {
-  info "Cleaning tool artifacts (~/.acronis-installer + legacy /tmp)..."
-  # ponytail: narrow patterns + parens (find precedence) — never touch other zips
-  find /tmp -maxdepth 1 -type f \
-       \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
-          -o -name 'Linux64.zip' -o -name 'CyberProtect_AgentFor*.bin' \) -print -delete 2>/dev/null
-  # v2.5.1 artifacts now live in ~/acronis-installer — clean same patterns there
-  find "$OUT_DIR" -maxdepth 1 -type f \
-       \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
-          -o -name 'acropsh_*.bin' -o -name 'Linux64.zip' \
-          -o -name 'CyberProtect_AgentFor*.bin' \) -print -delete 2>/dev/null
+  local -a removed=()
+  info "Cleaning tool artifacts (~/acronis-installer + legacy /tmp) ..."
+  # narrow patterns + parens (find precedence) — never touch other zips
+  mapfile -t removed < <(
+    find /tmp -maxdepth 1 -type f \
+         \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
+            -o -name 'Linux64.zip' -o -name 'CyberProtect_AgentFor*.bin' \) -print -delete 2>/dev/null
+    find "$OUT_DIR" -maxdepth 1 -type f \
+         \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' -o -name 'backup_traffic_*.log' \
+            -o -name 'Linux64.zip' -o -name 'CyberProtect_AgentFor*.bin' \) -print -delete 2>/dev/null
+  )
   rm -rf "$OUT_DIR/installer-tmp" "$OUT_DIR/cvt_tool" 2>/dev/null
-  success "Artifacts cleaned"
+  local f
+  for f in ${removed[@]+"${removed[@]}"}; do ui_line "${DIM}removed $f${RESET}"; done
+  success "Artifacts cleaned (${#removed[@]} file(s))"
   pause
 }
 
 ##############  UNZIP HELPER  #################
 check_and_install_unzip() {
   command -v unzip >/dev/null 2>&1 && return 0
-  warn "unzip not found — installing..."
-  if   command -v apt-get >/dev/null 2>&1; then apt-get update -qq && apt-get install -y unzip
-  elif command -v dnf     >/dev/null 2>&1; then dnf     install -y unzip
-  elif command -v yum     >/dev/null 2>&1; then yum     install -y unzip
-  elif command -v zypper  >/dev/null 2>&1; then zypper  -n install unzip
+  warn "unzip not found — installing ..."
+  if   command -v apt-get >/dev/null 2>&1; then run_bg "Installing unzip (apt)" bash -c 'apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1'
+  elif command -v dnf     >/dev/null 2>&1; then run_bg "Installing unzip (dnf)" bash -c 'dnf install -y -q unzip >/dev/null 2>&1'
+  elif command -v yum     >/dev/null 2>&1; then run_bg "Installing unzip (yum)" bash -c 'yum install -y -q unzip >/dev/null 2>&1'
+  elif command -v zypper  >/dev/null 2>&1; then run_bg "Installing unzip (zypper)" bash -c 'zypper -n -q install unzip >/dev/null 2>&1'
   else error "No supported package manager"; return 1
   fi
 }
 
 ##############  MANUAL INSTALL  ############
 # 2.9.1: manual mode = guided download + installer's own interactive TUI.
-# Uses the SAME interactive prompts as GUI mode (portal, version, token) —
-# only the install step differs: no -a, so Acronis' wizard (like the
-# component checklist with F12 help, Tab/Space navigation) appears.
 manual_install() {
   local BIN_HINT=${ACRONIS_BIN:-}
-  # optional: run an already-downloaded .bin directly
   if [[ -n $BIN_HINT && -f $BIN_HINT ]]; then
     info "Using provided .bin: $BIN_HINT (ACRONIS_BIN)"
     audit "manual mode: direct .bin $BIN_HINT"
@@ -1565,8 +1674,8 @@ manual_install() {
 }
 
 ##############  MAIN  #######################
-# 2.9.0: cli mode — run install headless then exit (for automation).
 # usage:
+#   sudo ./installer-acronis.sh                                  (menu)
 #   ACRONIS_MODE=cli ACRONIS_TOKEN=xxx [options] sudo -E ./installer-acronis.sh
 #   ACRONIS_MODE=manual [ACRONIS_BIN=/path/to/downloaded.bin] sudo -E ./installer-acronis.sh
 # options:
@@ -1575,19 +1684,17 @@ manual_install() {
 #   ACRONIS_VERSION   exact version | latest (default latest)
 #   ACRONIS_COMPONENT component id e.g. AgentForProxmox (default standard)
 #   ACRONIS_DEBUG     1 = installer -d verbose
-#   ACRONIS_KEEP_BIN 1 = keep downloaded .bin (default delete)
+#   ACRONIS_KEEP_BIN  1 = keep downloaded .bin (default delete)
+#   ACRONIS_ASCII     1 = ASCII-only symbols (old fonts / serial consoles)
+#   NO_COLOR          any value = no colours
 if [[ $MODE == manual ]]; then
-  # 2.9.1: manual mode — run the Acronis installer .bin directly so its own
-  # interactive TUI (component checklist, F12 descriptions, Tab/Space) shows,
-  # with the same guided setup as GUI mode (portal, version, arch, download
-  # with progress bar, token hidden in options-file) — but install itself is
-  # the installer's native setup wizard, not unattended -a.
+  ui_intro "ACRONIS AGENT TOOLS" "v$VERSION ${S_DOT} manual install"
   manual_install
   exit $?
 fi
 
 if [[ $MODE == cli ]]; then
-  [[ $EUID -ne 0 ]] && { error "cli mode must run as root (sudo -E)"; exit 1; }
+  ui_intro "ACRONIS AGENT TOOLS" "v$VERSION ${S_DOT} cli install"
   if install_agent; then
     audit "cli install: OK"
     exit 0

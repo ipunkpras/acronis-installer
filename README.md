@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-2.13.0-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.0.0-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -24,7 +24,7 @@ built for the Datacomm Cloud Business backup portal
 
 | | Feature | What it does |
 |---|---|---|
-| 🧭 | **Interactive menu** | Pick actions by number or one-letter shortcut — no flags to memorize |
+| 🧭 | **Interactive menu** | Arrow-key menu + one-letter shortcuts, Clack-style prompts — no flags to memorize |
 | 🔄 | **Dynamic installer picker** | Fetches live version & installer lists straight from the Datacomm BaaS portal |
 | 🔎 | **Smart filter** | Keyword-filter the installer list (e.g. `cyber`, `linux`) before downloading |
 | 📊 | **Validated downloads** | Real progress bar, exit-code + size check, atomic `.tmp → move` |
@@ -38,24 +38,33 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-🛡️   Acronis Cyber Protect Agent Tools
-─────────────────────────────────────────
- [1] Install Agent      (i)  guided multi-portal install
- [2] Uninstall Agent    (u)  two-step confirm + keep-config option
- [3] Check Services     (s)  service status + health verdict
- [4] acropsh Tool       (a)  official Acronis health check
- [5] CVT Tool           (c)  MSP port checker to portal
- [6] Clean Artifacts    (k)  remove leftover tool files
- [8] Check Components   (v)  inventory installed components
- [9] Collect SysInfo    (r)  official system report (KB)
- [T] Transfer Outputs   (t)  send logs+reports to another host
- ╾───────┤ misc ├───────╼
- [7] Help               (h)  usage guide + contacts
- [0] Exit               (q)  quit to the shell
- ────────────────────────────
- ● Footer: host + primary-NIC IP, live agent version & acronis_mms state,
-   portal reachability — shown under the menu
+┌   ACRONIS AGENT TOOLS   v3.0.0
+│  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
+│
+│  ➜  Host     web01 · 10.0.0.5
+│  ➜  Agent    ● running  acronis_mms · v25.1.456
+│  ➜  Portal   ● reachable  https://cloudbackup.datacomm.co.id
+│  ➜  Mon 14 Dec 2026 10:22 WIB · ready in 41 ms
+│
+◆  What do you want to do?
+│  ● i Install agent          guided multi-portal install
+│  ○ u Uninstall agent        remove agent, two-step confirm
+│  ○ s Check services         service status + health verdict
+│  ○ v Check components       inventory installed components
+│  ○ a acropsh health check   official Acronis health check
+│  ○ c CVT port checker       MSP ports to the portal
+│  ○ r Collect sysinfo        official system report (KB)
+│  ○ d Backup traffic debug   live RX/TX monitor for stuck backups
+│  ○ t Transfer outputs       send logs + reports via SCP
+│  ○ k Clean artifacts        remove leftover tool files
+│  ○ h Help                   usage guide + contacts
+│  ○ q Exit                   quit to the shell
+└  up/down move · enter select · esc cancel
 ```
+
+Navigate with **↑/↓** (or `j`/`k`), **Enter** to select, or press the **yellow shortcut letter** to jump straight in. **Esc** cancels any prompt.
+Prompts follow the [Clack](https://github.com/bombshell-dev/clack) look: `◆` active, `◇` answered, `▲` warning, `■` error/cancelled.
+Old fonts / serial consoles: `ACRONIS_ASCII=1` switches to plain ASCII symbols. `NO_COLOR=1` (or piping the output) disables colours.
 
 <details>
 <summary>📖 <b>Menu details</b> — what each option does</summary>
@@ -240,6 +249,25 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.0.0</b> — UI redesign (Vite / Clack style) + review fixes</summary>
+
+**UI** — every screen now uses one small prompt kit in the style of modern CLI tools: `┌ │ └` guide rail, arrow-key select menus with shortcut letters, y/n toggle confirms, masked token/password input, `◒◐◓◑` spinner ending in a `◇ done` / `■ failed` line, `█░` download bar, Vite-style status block with "ready in N ms". `ACRONIS_ASCII=1` = ASCII symbols, `NO_COLOR` / non-TTY = no colours (clean CI logs in cli mode).
+
+**Fixes found in review**
+* Root check now runs before anything is written (non-root users got mkdir / permission errors first).
+* cli mode crashed under `set -u` when `ACRONIS_RAIN` or `ACRONIS_TOKEN` was unset (instead of the friendly error).
+* `umask 077` for the token file leaked into the whole session — every later log/report became `600` and unreadable over SFTP.
+* Registration token was echoed on screen while typing — now masked.
+* Menu item `[10]` was unreachable (`read -n1` took `1` = Install).
+* Token options-file is now shredded on any exit, including Ctrl-C mid-install.
+* acropsh: `TMPDIR` no longer leaks into the session; a manually saved `acropsh.zip` is no longer deleted after each run; ZIP check uses `unzip -tq` (no `file` binary needed); `python3` pre-check.
+* Collect SysInfo no longer reports an **old** report as fresh when the systeminfo binary fails.
+* Transfer Outputs: default dir `~/acronis-collected` was expanded on the *local* machine; key-auth path now uses `BatchMode=yes` and the same mkdir pre-check; fallback dir is per-user `700` instead of a shared `777`.
+* Install result no longer waits up to 30 s after the installer exits.
+* WIB clock now really uses `Asia/Jakarta`; "delete installer" removes only the installer just used.
+
+</details>
 
 <details><summary><b>2.13.0</b> — REVERT: Backup Traffic Debug back to NIC-level RX/TX (undo v2.12.0 precision mode)</summary>
 
