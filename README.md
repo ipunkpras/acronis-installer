@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.1.2-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.1.3-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -39,7 +39,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.1.2
+┌   ACRONIS AGENT TOOLS   v3.1.3
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -122,7 +122,7 @@ Official Acronis system report (`systeminfo` binary, `acrocmd sysinfo` fallback 
 `~/acronis-installer/system_report_<timestamp>/`. Only a report created by *this* run counts as success.
 
 ### Backup traffic debug `(d)`
-Agent-to-cloud connection snapshot + live RX/TX on the default-route NIC; press `q` for a verdict.
+Lists the Acronis agent's connections to the cloud (peer + process: `mms`/`aakore` to ports 443, 8443, 44445, 55556, 7770–7800 or the portal IPs — unrelated HTTPS is ignored), then live RX/TX on the default-route NIC with the agent connection count; press `q` for a verdict (healthy / upload stalled / no connection).
 
 ### Transfer outputs `(t)`
 Bundles logs + reports into one tarball and sends it via SCP (password via native `SSH_ASKPASS`, or SSH key).
@@ -159,14 +159,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.2/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.3/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.1.2"
+# readonly VERSION="3.1.3"
 ```
 
 ### From a clone
@@ -181,7 +181,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.2/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.3/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -268,6 +268,15 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.1.3</b> — FIX: Backup traffic debug reported "NO agent-to-cloud connection" during a running backup</summary>
+
+* Root cause: `ss` ran without `-n`, so ports were printed as service names (`:https`) and the `:443` match never hit — the connection count was **always 0**, whatever the agent was doing (bug present since 2.11.0).
+* New detection (numeric `ss -tnp`): a connection counts only if it belongs to an Acronis process (`mms`, `aakore`, `acronis*`, `schedul*`, `acro*`) going to an Acronis port (443, 8443, 44445, 55556, 7770–7800), goes to the cloud-storage data ports 44445 / 55556, or goes to the portal IPs. Unrelated HTTPS traffic (kubelet, apt, …) no longer counts.
+* The snapshot lists each agent connection (peer + process); every live sample shows `agent conns N`; the log also keeps the full `ss -tnp` output.
+* "Stalled" now means upload (TX) below 5 KB/s — a busy NIC is never exactly 0 B/s. Heavy upload with no attributable connection → warning (unknown process name), not an error.
+
+</details>
 
 <details><summary><b>3.1.2</b> — Every feature ends with one clear final result</summary>
 

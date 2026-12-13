@@ -1,6 +1,16 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.1.2"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.1.3"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.1.3 — FIX Backup traffic debug always said "NO agent-to-cloud
+#   connection found" even while a backup was uploading: `ss` ran without
+#   -n, so ports showed as names (":https") and the ":443" grep never
+#   matched. New agent_conns(): numeric ss, counts only connections of
+#   Acronis processes to Acronis ports (443/8443/44445/55556/7770-7800),
+#   any connection to the cloud-storage ports 44445/55556, or to the portal
+#   IPs — unrelated HTTPS (kubelet, apt, ...) no longer counts. Snapshot
+#   lists peer + process, live lines show "agent conns N", idle = TX below
+#   5 KB/s (a busy NIC is never exactly 0), and a heavy upload with no
+#   attributable connection now gives a warning instead of a hard error.
 # 3.1.2 — every feature now ends with ONE clear final verdict (since 3.0.0
 #   several flows just stopped after the spinner's ◇ line):
 #   - Uninstall: Verification block (acronis_mms stopped? files removed?)
@@ -1590,27 +1600,70 @@ check_services() {
 }
 
 ##############  BACKUP TRAFFIC DEBUG  ##########
+# 3.1.3: Acronis agent <-> cloud connections, NUMERIC ports.
+# Before: `ss -t state established | grep ':443'` without -n — ss printed
+# ports as service names (":https"), so the count was ALWAYS 0 and the
+# verdict always said "NO agent-to-cloud connection" even while a backup
+# was uploading. A plain ":443" match would also count every unrelated
+# HTTPS connection (kubelet, apt, ...), so a connection now counts only if:
+#   - it belongs to an Acronis process (mms, aakore, acronis*, schedul*,
+#     acro*) and goes to an Acronis port (443, 8443, 44445, 55556,
+#     7770-7800), or
+#   - it goes to an Acronis cloud-storage data port (44445 / 55556), or
+#   - its peer is one of the portal's IP addresses.
+# Output: one "peer<TAB>process" line per connection.
+agent_conns() {
+  local ips=" ${1:-} "
+  ss -tnp state established 2>/dev/null | awk -v ips="$ips" '
+    /^(Recv-Q|Netid|State)/ { next }
+    {
+      n = 0; peer = ""
+      for (i = 1; i <= NF; i++) if ($i ~ /:[0-9]+$/) { n++; if (n == 2) peer = $i }
+      if (peer == "") next
+      port = peer; sub(/.*:/, "", port)
+      ip = peer;   sub(/:[0-9]+$/, "", ip); gsub(/^\[|\]$/, "", ip); sub(/^::ffff:/, "", ip)
+      proc = ""
+      if (match($0, /users:\(\("[^"]+"/)) proc = substr($0, RSTART + 9, RLENGTH - 10)
+      acr_proc = (proc ~ /acronis|aakore|^mms$|^schedul|^acro/)
+      acr_port = (port ~ /^(443|8443|44445|55556)$/ || (port >= 7770 && port <= 7800))
+      if ((acr_proc && acr_port) || port ~ /^(44445|55556)$/ || index(ips, " " ip " ") > 0)
+        print peer "\t" (proc == "" ? "-" : proc)
+    }'
+}
+
 run_backup_traffic_debug() {
   local output_file="$OUT_DIR/backup_traffic_$(hostname)_$(date +%F).log"
   local iface rx0 tx0 rx1 tx1 rate_rx rate_tx cum_rx cum_tx line stopkey
-  local samples=0 idle=0 nconn=0 portal_ips verdict
+  local samples=0 idle=0 nconn=0 maxconn=0 portal_ips verdict conns peer proc avg_tx
   cum_rx=0; cum_tx=0
 
   iface=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'dev \K[^ ]+')
   [[ -z $iface ]] && { error "No default route — cannot pick the NIC"; pause; return 1; }
+  portal_ips=$(getent hosts "$PORTAL_HOST" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
 
   info "Live RX/TX on NIC ${BOLD}$iface${RESET}"
   ui_line "${DIM}log: $output_file${RESET}"
 
   # phase 1: agent-to-cloud connection snapshot
-  ui_section "Agent-to-cloud connections" "ss -tunp"
+  conns=$(agent_conns "$portal_ips")
+  nconn=$(grep -c . <<< "$conns")
+  maxconn=$nconn
+  ui_section "Agent-to-cloud connections" "$nconn found ${S_DOT} ss -tnp"
   {
-    echo "=== Agent-to-cloud connections (ss -tunp) ==="
-    ss -tunp 2>/dev/null | awk 'NR==1 || /cloudbackup|:8443|:443|:7793|mms|acronis/'
+    echo "=== Agent-to-cloud connections (peer / process) ==="
+    printf '%s\n' "${conns:-none}"
+    echo ""
+    echo "=== All established TCP (ss -tnp, for reference) ==="
+    ss -tnp state established 2>/dev/null
   } > "$output_file"
-  tail -n +2 "$output_file" | ui_pipe
-  nconn=$(ss -t state established 2>/dev/null | grep -cE ':(8443|443|7793)' || true)
-  portal_ips=$(getent hosts "$PORTAL_HOST" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
+  if (( nconn > 0 )); then
+    while IFS=$'\t' read -r peer proc; do
+      ui_line "${GREEN}${S_CHECK}${RESET} $(printf '%-28s' "$peer") ${DIM}$proc${RESET}"
+    done <<< "$(head -10 <<< "$conns")"
+    (( nconn > 10 )) && ui_line "${DIM}... and $(( nconn - 10 )) more (see log)${RESET}"
+  else
+    ui_line "${YELLOW}${S_OFF}${RESET} none identified ${DIM}(full ss output is in the log)${RESET}"
+  fi
 
   # phase 2: live rate monitor, 2s sampling, q to stop
   ui_section "Live traffic" "every 2s ${S_DOT} press q to stop"
@@ -1624,28 +1677,36 @@ run_backup_traffic_debug() {
     cum_rx=$((cum_rx + (rx1 - rx0)))
     cum_tx=$((cum_tx + (tx1 - tx0)))
     samples=$((samples + 1))
-    printf -v line '%(%H:%M:%S)T  RX %6d KB/s  TX %6d KB/s  (total RX %s MB / TX %s MB)' -1 "$rate_rx" "$rate_tx" \
+    printf -v line '%(%H:%M:%S)T  RX %6d KB/s  TX %6d KB/s  agent conns %2d  (total RX %s MB / TX %s MB)' -1 "$rate_rx" "$rate_tx" "$nconn" \
       "$(awk -v b="$cum_rx" 'BEGIN{printf "%.1f", b/1048576}')" "$(awk -v b="$cum_tx" 'BEGIN{printf "%.1f", b/1048576}')"
     echo "$line" >> "$output_file"
     ui_line "$line"
     if read -rsn1 -t 2 stopkey 2>/dev/null; then
       [[ ${stopkey,,} == "q" ]] && break
     fi
-    nconn=$(ss -t state established 2>/dev/null | grep -cE ':(8443|443|7793)' || true)
-    if (( rate_rx == 0 && rate_tx == 0 )); then idle=$((idle + 1)); else idle=0; fi
+    nconn=$(agent_conns "$portal_ips" | grep -c .)
+    (( nconn > maxconn )) && maxconn=$nconn
+    # 3.1.3: "idle" = upload (TX) below 5 KB/s — the whole NIC is never
+    # exactly 0 B/s on a busy host, so the old rx==0 && tx==0 never fired
+    if (( rate_tx < 5 )); then idle=$((idle + 1)); else idle=0; fi
     rx0=$rx1; tx0=$tx1
   done
+  avg_tx=$(( samples > 0 ? cum_tx / (samples * 2) / 1024 : 0 ))
 
   # phase 3: verdict
-  if   (( nconn == 0 )); then
-    verdict="NO agent-to-cloud connection found (ports 443/8443/7793). Backup cannot upload - check network/firewall or agent registration."
-    error "$verdict"
+  ui_bar
+  if (( maxconn == 0 && avg_tx >= 50 )); then
+    verdict="Upload traffic is flowing (avg TX $avg_tx KB/s) but no connection could be attributed to the Acronis agent. Check the connection list in the log - the agent process may use a name this tool does not know yet."
+    warn "${BOLD}Traffic debug completed${RESET} — $verdict"
+  elif (( maxconn == 0 )); then
+    verdict="NO agent-to-cloud connection found and no upload traffic (avg TX $avg_tx KB/s). Backup cannot upload - check network/firewall or agent registration."
+    error "${BOLD}Traffic debug completed${RESET} — $verdict"
   elif (( idle >= 3 )); then
-    verdict="Connection present but NO traffic for $idle consecutive samples. Upload stalled - likely cloud-side or agent pipeline issue (not local network)."
-    warn "$verdict"
+    verdict="Agent connection present ($maxconn) but upload below 5 KB/s for the last $idle samples. Upload stalled - likely cloud-side or agent pipeline issue (not local network)."
+    warn "${BOLD}Traffic debug completed${RESET} — $verdict"
   else
-    verdict="Traffic flowing and connection present - network healthy. If portal progress is stuck, cause is elsewhere (plan/portal side)."
-    success "$verdict"
+    verdict="Agent connection present ($maxconn) and upload flowing (avg TX $avg_tx KB/s) - network healthy. If portal progress is stuck, the cause is elsewhere (plan/portal side)."
+    success "${BOLD}Traffic debug completed${RESET} — $verdict"
   fi
   {
     echo ""
