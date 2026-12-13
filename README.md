@@ -69,56 +69,62 @@ Old fonts / serial consoles: `ACRONIS_ASCII=1` switches to plain ASCII symbols. 
 <details>
 <summary>📖 <b>Menu details</b> — what each option does</summary>
 
-### [1] Install Agent `(i)`
-1. Fetches the available version list from the portal (live).
-2. You pick a version number.
-3. Installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to manual keyword filter on unsupported arch.
-4. Enter your **Registration Token**.
-6. Script downloads (validated), then installs with live output + heartbeat.
+Every option is reached with the arrow keys + Enter, or directly with its shortcut letter.
+
+### Install agent `(i)`
+1. Pick the **portal** (Datacomm preset, or a custom download-base URL + optional `-C` registration server).
+2. The version list is fetched live from the portal — pick one (newest first, marked *latest*).
+3. Installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to a keyword filter + list on unsupported arch.
+4. Enter your **Registration Token** — input is masked (`•••`), and the token goes into a mode-600 options-file (never visible in `ps`, shredded after install or on Ctrl-C).
+5. Pick an optional component (standard agent is the default), and whether to enable the installer debug log.
+6. The installer is downloaded (validated, progress bar) and installed with live output + a heartbeat every 30 s.
 7. After install it verifies `acronis_mms` is active, then offers to delete the downloaded installer.
 
 > 📄 Install log + downloaded installer: `~/acronis-installer/` (per user)
-> ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C; a heartbeat line prints every 30 s.
+> ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C.
 
-### [2] Uninstall Agent `(u)`
-Runs Acronis’ own uninstaller, checks its exit code, then verifies
-`acronis_mms` is really stopped. Warns if a reboot may still be needed
-(kernel module).
+### Uninstall agent `(u)`
+Shows the service summary, then a **two-step confirmation** (Yes, then type `UNINSTALL`).
+Then asks **“Keep config, logs & registration for a reinstall?”**:
+- Yes → uninstalls with `--no-purge` — `/opt/acronis` config, logs and portal registration are kept, so a reinstall needs no new token
+- No (default) → full purge
 
-After the two-step confirmation, it asks **“Keep config, logs &
-registration for reinstall? [y/N]”**:
-- `y` → uninstalls with `--no-purge` — `/opt/acronis` config, logs and
-  portal registration are kept, so a reinstall does not need a new
-  registration token
-- `n` / Enter → full purge (previous behaviour)
+Runs Acronis’ own uninstaller, checks its exit code, then verifies `acronis_mms` is really stopped (warns if a reboot may be needed).
 
-### [3] Check Services `(s)`
-Green/red status for the two core agent services: `acronis_mms` and `aakore`.
+### Check services `(s)`
+Active/inactive status for `aakore`, `acronis_mms`, `acronis_schedule`, `acronis_kmod_service` + a health verdict.
 
-### [4] acropsh Tool `(a)`
-Downloads and runs the official Acronis Linux agent health-check
-(`main.py` / `linuxAgentChecks.py`) from the Acronis support repository —
-analyzes internal agent state. The HTML report is moved into
-`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link
-401s, drop the zip manually at `~/acronis-installer/acropsh.zip` and rerun
-this menu item.
+### Check components `(v)`
+Agent version, registered agents with versions, feature directories under `/usr/lib/Acronis`, and snapapi kernel module state.
 
-### [5] CVT Tool `(c)`
-Downloads and runs the **MSP Port Checker**
-(`msp_port_checker_packed.exe` for Linux) to verify every required port to
-`cloudbackup.datacomm.co.id` is open. You enter your Acronis Login ID; the
-password prompt is **hidden** (no echo — safe for screen-shares and history).
+### acropsh health check `(a)`
+Downloads and runs the official Acronis Linux agent health check (`main.py` / `linuxAgentChecks.py`). The HTML report lands in
+`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, save the zip manually as
+`~/acronis-installer/acropsh.zip` and rerun — the manual zip is kept for later runs. Needs `python3`.
+
+### CVT port checker `(c)`
+Downloads and runs the **MSP Port Checker** to verify every required port to `cloudbackup.datacomm.co.id`.
+You enter your portal login; the password is **masked**. 2FA OTP prompts are relayed to the tool.
 
 > 📄 Result log: `~/acronis-installer/cvt_<HOSTNAME>_<DATE>.log`
 
-### [6] Clean Artifacts `(k)`
-Deletes only files this tool created: `cvt_*.log`, `acropsh_*.log`,
-`acropsh_*.zip`, `acropsh_*.bin`, `Linux64.zip`, and kept
-`CyberProtect_AgentFor*.bin` installers — nothing else in `/tmp` is touched.
+### Collect sysinfo `(r)`
+Official Acronis system report (`systeminfo` binary, `acrocmd sysinfo` fallback for older agents), copied to
+`~/acronis-installer/system_report_<timestamp>/`. Only a report created by *this* run counts as success.
 
-### [7] Help `(h)`
-Built-in usage guide — explains what every menu function does, where logs
-and reports are written, and the audit trail location.
+### Backup traffic debug `(d)`
+Agent-to-cloud connection snapshot + live RX/TX on the default-route NIC; press `q` for a verdict.
+
+### Transfer outputs `(t)`
+Bundles logs + reports into one tarball and sends it via SCP (password via native `SSH_ASKPASS`, or SSH key).
+Default destination is `acronis-collected` in the remote user's home. Installer `.bin` files are never included.
+
+### Clean artifacts `(k)`
+Deletes only files this tool created: `cvt_*.log`, `acropsh_*.log/zip`, `backup_traffic_*.log`, `Linux64.zip`,
+kept `CyberProtect_AgentFor*.bin` installers — in `~/acronis-installer/` and legacy `/tmp`. Nothing else is touched.
+
+### Help `(h)` · Exit `(q)`
+Built-in usage guide (every option, key bindings, audit-trail location, contacts) · quit to the shell.
 
 </details>
 
@@ -144,14 +150,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v2.13.0/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.0.0/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="2.10.1"
+# readonly VERSION="3.0.0"
 ```
 
 ### From a clone
@@ -166,7 +172,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v2.13.0/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.0.0/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -216,6 +222,8 @@ ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
 | `ACRONIS_COMPONENT` | e.g. `AgentForProxmox` | standard agent |
 | `ACRONIS_DEBUG` | `1` = installer `-d` verbose log | off |
 | `ACRONIS_KEEP_BIN` | `1` = keep the downloaded `.bin` | delete |
+| `ACRONIS_ASCII` | `1` = plain ASCII symbols (old fonts / serial consoles), any mode | off |
+| `NO_COLOR` | any value = no colours (also automatic when output is piped) | colours on |
 
 Behavior: missing token / unknown version / bad component → clean error message and `exit 1` — it never blocks waiting for a prompt. Success ends `exit 0`. Ansible example:
 
@@ -241,7 +249,8 @@ Behavior: missing token / unknown version / bad component → clean error messag
 | **OS** | Any modern Linux — Ubuntu, Debian, RHEL, Rocky, AlmaLinux, CentOS, SLES |
 | **Privileges** | root (`sudo`) — the script self-checks and exits otherwise |
 | **Network** | Outbound internet to the Datacomm portal + Acronis support downloads |
-| **Packages** | `wget`; `unzip` is auto-installed if missing; `python3` only for acropsh |
+| **Packages** | `wget` + `curl`; `unzip` is auto-installed if missing; `python3` only for acropsh |
+| **Terminal** | UTF-8 terminal for the Clack-style symbols — otherwise run with `ACRONIS_ASCII=1` |
 | **Credentials** | Acronis account on the Datacomm BaaS portal (login + registration token) |
 
 ---
