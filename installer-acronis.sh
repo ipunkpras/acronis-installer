@@ -1,6 +1,15 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.2.1"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.3.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.3.0 — NEW menu item "g Re-register agent": register the installed agent
+#   again with a new token (other tenant / portal, offline or deleted
+#   machine) WITHOUT reinstalling. Follows the official Acronis docs
+#   (Registering workloads by using a registration token / Unregistering
+#   workloads, command line; KB 67492): RegisterAgent -o unregister, then
+#   -o register -t cloud -a <data center address> --token <token>. Token
+#   format checked (XXXX-XXXX-XXXX), address must be https://host, one
+#   Yes/No confirm, Verification + final verdict, token never in the logs.
+#   Help: new page "Re-register agent"; "Which feature?" moved to key w.
 # 3.2.1 — Clean artifacts: preview + confirm. Before it deleted at once,
 #   incl. the installer .bin the user chose to KEEP (breaking the local-
 #   installer reuse), removed installer-tmp/ + cvt_tool/ without listing
@@ -698,6 +707,7 @@ MENU_ITEMS=(
   "i|Install agent|guided multi-portal install"
   "u|Uninstall agent|remove agent completely (yes/no)"
   "e|Reinstall agent|keep config & registration, install again"
+  "g|Re-register agent|new token / other tenant, no reinstall"
   "s|Check services|service status + health verdict"
   "v|Check components|inventory installed components"
   "a|acropsh health check|official Acronis health check"
@@ -732,6 +742,7 @@ show_main_menu() {
     i) audit "MENU: install_agent start";  install_agent  && audit "ACTION install_agent: OK"   || { audit "ACTION install_agent: FAILED"; };;
     u) audit "MENU: uninstall_agent start"; uninstall_agent && audit "ACTION uninstall_agent: OK" || { audit "ACTION uninstall_agent: FAILED"; };;
     e) audit "MENU: reinstall_agent start"; reinstall_agent && audit "ACTION reinstall_agent: OK" || { audit "ACTION reinstall_agent: FAILED"; };;
+    g) audit "MENU: reregister_agent start"; reregister_agent && audit "ACTION reregister_agent: OK" || { audit "ACTION reregister_agent: FAILED"; };;
     s) audit "MENU: check_services"; check_services;;
     v) audit "MENU: check components"; check_components;;
     a) audit "MENU: acropsh start"; run_acropsh && audit "ACTION acropsh: OK" || { audit "ACTION acropsh: FAILED"; };;
@@ -1351,6 +1362,135 @@ reinstall_agent() {
   return "$rc"
 }
 
+##############  RE-REGISTER AGENT  ##########
+# 3.3.0: re-register the installed agent to a portal / tenant with a
+# registration token, WITHOUT reinstalling. Steps follow the official
+# Acronis Cyber Protection documentation:
+#   - Registering workloads by using a registration token (command line):
+#     sudo "/usr/lib/Acronis/RegisterAgentTool/RegisterAgent" -o register \
+#          -t cloud -a <service address> --token <registration token>
+#     <service address> = the exact data center URL seen after logging in
+#     to the portal (e.g. https://eu2.company.cloud); token = 12 characters
+#     in three hyphen-separated segments.
+#   - Generating a registration token: Devices > All devices > Add >
+#     Registration token > Generate (per tenant, default lifetime 3 days;
+#     a protection plan can be attached to the token).
+#   - Unregistering workloads (command line): unregister without uninstall:
+#     sudo "/usr/lib/Acronis/RegisterAgentTool/RegisterAgent" -o unregister
+#   - KB 67492 ("failed to validate possible tenant change: no access to
+#     tenant"): remove the device from the old tenant, then register again
+#     — so this flow unregisters first, then registers.
+# Note: RegisterAgent only accepts the token as an argument (no options
+# file), so it is visible in `ps` for the few seconds the command runs.
+REGISTER_TOOL=/usr/lib/Acronis/RegisterAgentTool/RegisterAgent
+
+reregister_agent() {
+  local addr tok ok rc sel unreg_ok=1 t0
+  if [[ ! -x $REGISTER_TOOL ]]; then
+    error "Registration tool not found — the agent is not installed"
+    ui_line "${DIM}expected: $REGISTER_TOOL ${S_DOT} use Install agent (i) first${RESET}"
+    pause; return 1
+  fi
+
+  info "Re-register = remove this machine's registration, then register it again"
+  ui_line "${DIM}with a new token. The agent is NOT reinstalled; backups made so far stay${RESET}"
+  ui_line "${DIM}in the cloud storage.${RESET}"
+  svc_table \
+    aakore "Acronis Agent Core" \
+    acronis_mms "Managed Machine Service"
+
+  STEP_N=0; STEP_TOTAL=5
+
+  # 1. service address (exact data center URL, per the Acronis docs)
+  step "Portal (data center address)"
+  ui_select sel "Register to which portal?" 0 \
+    "|https://${PORTAL_HOST}|Datacomm preset" \
+    "|Custom address|another data center URL" || { warn "Re-register cancelled — nothing changed."; pause; return 1; }
+  if (( sel == 0 )); then
+    addr="https://${PORTAL_HOST}"
+  else
+    while :; do
+      ui_text addr "Data center address" "" 1 "the URL you see after logging in, e.g. https://eu2.company.cloud" \
+        || { warn "Re-register cancelled — nothing changed."; pause; return 1; }
+      addr=${addr%/}
+      [[ $addr =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ ]] && break
+      warn "Use only https://<host> — no path (e.g. https://eu2.company.cloud)"
+    done
+  fi
+  addr=${addr%/}
+
+  # 2. registration token: 12 characters, three hyphen-separated segments
+  step "Registration token"
+  ui_line "${DIM}portal: Devices > All devices > Add > Registration token > Generate${RESET}"
+  ui_line "${DIM}(select the customer tenant first; default token lifetime is 3 days)${RESET}"
+  while :; do
+    ui_password tok "Registration token" 1 "format XXXX-XXXX-XXXX ${S_DOT} input hidden" \
+      || { warn "Re-register cancelled — nothing changed."; pause; return 1; }
+    tok=${tok//[[:space:]]/}
+    [[ $tok =~ ^[A-Za-z0-9]{4}-[A-Za-z0-9]{4}-[A-Za-z0-9]{4}$ ]] && break
+    warn "A registration token is 12 characters in three segments: XXXX-XXXX-XXXX"
+  done
+
+  # 3. confirm
+  step "Confirm"
+  ui_note "Re-register plan" \
+    "1. unregister this machine from its current portal / tenant" \
+    "2. register it to ${BOLD}$addr${RESET}" \
+    "${DIM}between 1 and 2 the machine is not registered (no backups run)${RESET}"
+  ui_confirm ok "Re-register this machine now?" n
+  if [[ $ok != y ]]; then
+    tok=''; info "Re-register cancelled — nothing changed."; audit "reregister: cancelled"; pause; return 0
+  fi
+  audit "reregister: confirmed, target=$addr"
+
+  # 4. unregister (Acronis docs: RegisterAgent -o unregister)
+  step "Unregister"
+  if ! run_bg "Unregistering agent" "$REGISTER_TOOL" -o unregister; then
+    unreg_ok=0
+    warn "Unregister failed — the machine may not be registered at the moment."
+    ui_confirm ok "Continue and register anyway?" y
+    if [[ $ok != y ]]; then
+      tok=''; error "Re-register stopped after a failed unregister"; audit "reregister: unregister failed, stopped"; pause; return 1
+    fi
+  fi
+
+  # 5. register (Acronis docs: -o register -t cloud -a <address> --token <token>)
+  step "Register"
+  run_bg "Registering to $addr" "$REGISTER_TOOL" -o register -t cloud -a "$addr" --token "$tok"
+  rc=$?
+  tok=''
+  sleep 3
+
+  ui_section "Verification"
+  if (( rc == 0 )); then
+    ui_line "${GREEN}${S_CHECK}${RESET} RegisterAgent exit code 0"
+  else
+    ui_line "${RED}${S_CROSS}${RESET} RegisterAgent exit code $rc"
+  fi
+  if systemctl is-active --quiet acronis_mms 2>/dev/null; then
+    ui_line "${GREEN}${S_CHECK}${RESET} acronis_mms service active"
+  else
+    ui_line "${YELLOW}${S_OFF}${RESET} acronis_mms not active (check: systemctl status acronis_mms)"
+  fi
+  (( unreg_ok )) || ui_line "${YELLOW}${S_OFF}${RESET} unregister step had failed (continued on request)"
+
+  ui_bar
+  if (( rc == 0 )); then
+    success "${BOLD}Re-register completed${RESET} — $(hostname) is registered to $addr"
+    ui_line "${DIM}Next: in the portal, check the machine is online; apply a protection plan${RESET}"
+    ui_line "${DIM}if the token did not include one.${RESET}"
+    audit "reregister: OK target=$addr"
+  else
+    error "${BOLD}Re-register FAILED${RESET} (RegisterAgent exit $rc) — the machine is probably NOT registered now"
+    ui_line "${DIM}Check: token not expired (default 3 days), right tenant, exact data center${RESET}"
+    ui_line "${DIM}address, network ports (CVT port checker, c). Output of RegisterAgent is above.${RESET}"
+    ui_line "${DIM}Then run Re-register again with a new token.${RESET}"
+    audit "reregister: FAILED rc=$rc target=$addr"
+  fi
+  pause
+  return "$rc"
+}
+
 ##############  COMPONENT CHECK  #############
 # 2.7.0: inventory of installed Acronis components
 check_components() {
@@ -1926,7 +2066,12 @@ _h_page() {   # title shortcut
 }
 _h_sec()  { ui_section "$1"; }
 _h_txt()  { local l; for l in "$@"; do ui_line "$l"; done; }
-_h_bul()  { local l; for l in "$@"; do ui_line "${CYAN}${S_DOT}${RESET} $l"; done; }
+_h_bul()  {
+  local l
+  for l in "$@"; do
+    if [[ $l == "  "* ]]; then ui_line "  ${DIM}${l:2}${RESET}"; else ui_line "${CYAN}${S_DOT}${RESET} $l"; fi
+  done
+}
 # an item starting with two spaces continues the previous one (no number/icon)
 _h_num()  {
   local i=1 l
@@ -1995,6 +2140,28 @@ help_topic() {
      _h_txt "${GREEN}${S_OK}${RESET} \"Reinstall completed — running again (registration kept)\""
      _h_sec "Tips"
      _h_tip "Cancel (Esc) before step 4 = the current agent is not touched."
+     ;;
+  g) _h_page "Re-register agent" g
+     _h_sec "What it does"
+     _h_txt "Removes this machine's registration and registers it again with a" \
+            "new token. The agent is not reinstalled."
+     _h_sec "When to use it"
+     _h_bul "Move the machine to another customer / tenant or portal" \
+            "The machine shows offline or as unregistered in the portal" \
+            "The machine was deleted in the portal by mistake"
+     _h_sec "You need"
+     _h_bul "A registration token (XXXX-XXXX-XXXX) for the target tenant:" \
+            "  portal: Devices > All devices > Add > Registration token > Generate" \
+            "The exact data center address (the URL after you log in)"
+     _h_sec "Steps"
+     _h_num "Portal: Datacomm preset, or type the data center address" \
+            "Registration token (hidden while typing)" \
+            "Confirm" "Unregister, then register (official Acronis RegisterAgent)"
+     _h_sec "Result"
+     _h_txt "${GREEN}${S_OK}${RESET} \"Re-register completed — registered to <address>\""
+     _h_sec "Tips"
+     _h_tip "Tokens last 3 days by default — if it fails, generate a new one." \
+            "Apply a protection plan in the portal if the token had none."
      ;;
   s) _h_page "Check services" s
      _h_sec "What it does";   _h_txt "Shows whether the 4 Acronis services are running."
@@ -2088,11 +2255,12 @@ help_topic() {
             "Reports (system_report_*, *.html), install logs and the audit log" \
             "  are kept. Only ~/acronis-installer/ and /tmp are looked at."
      ;;
-  g) _h_page "Which feature should I use?"
+  w) _h_page "Which feature should I use?"
      _h_sec "Find your situation"
      _h_guide() { ui_line "$(printf '%-40s' "$1") ${CYAN}${S_ARROW}${RESET} ${YELLOW}$2${RESET}  $3"; }
      _h_guide "New server, no agent yet"                 i "Install agent"
      _h_guide "Agent broken, keep the registration"      e "Reinstall agent"
+     _h_guide "Move to another tenant / new token"       g "Re-register agent"
      _h_guide "Server retired"                           u "Uninstall agent"
      _h_guide "Backup failed / machine offline"          s "Check services"
      _h_guide "Not sure what is installed"               v "Check components"
@@ -2131,10 +2299,11 @@ help_topic() {
 }
 
 HELP_TOPICS=(
-  "g|Which feature should I use?|start here if unsure"
+  "w|Which feature should I use?|start here if unsure"
   "i|Install agent|put the agent on a new server"
   "u|Uninstall agent|remove the agent completely"
   "e|Reinstall agent|fix a broken agent, keep registration"
+  "g|Re-register agent|new token or another tenant"
   "s|Check services|is the agent running?"
   "v|Check components|what is installed?"
   "a|acropsh health check|full official diagnosis"

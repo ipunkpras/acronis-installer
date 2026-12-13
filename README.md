@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.2.1-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.3.0-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -27,6 +27,7 @@ built for the Datacomm Cloud Business backup portal
 | 🧭 | **Interactive menu** | Arrow-key menu + one-letter shortcuts, Clack-style prompts — no flags to memorize |
 | 🔄 | **Dynamic installer picker** | Reuses an installer already on the machine, or fetches live version & installer lists from the Datacomm BaaS portal |
 | ♻️ | **Reinstall** | Remove + install again while keeping config, logs & portal registration |
+| 🔑 | **Re-register** | New token / other tenant or portal without reinstalling — official Acronis `RegisterAgent` steps |
 | 🔎 | **Smart filter** | Keyword-filter the installer list (e.g. `cyber`, `linux`) before downloading |
 | 📊 | **Validated downloads** | Real progress bar, exit-code + size check, atomic `.tmp → move` |
 | ⚙️ | **Robust install** | Live output, 30 s heartbeat, real exit code — no fake “completed” |
@@ -39,7 +40,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.2.1
+┌   ACRONIS AGENT TOOLS   v3.3.0
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -51,6 +52,7 @@ built for the Datacomm Cloud Business backup portal
 │  ● i Install agent          guided multi-portal install
 │  ○ u Uninstall agent        remove agent completely (yes/no)
 │  ○ e Reinstall agent        keep config & registration, install again
+│  ○ g Re-register agent      new token / other tenant, no reinstall
 │  ○ s Check services         service status + health verdict
 │  ○ v Check components       inventory installed components
 │  ○ a acropsh health check   official Acronis health check
@@ -99,6 +101,16 @@ For a broken or outdated agent that should stay registered in the portal. One **
 3. The agent is installed again.
 
 Cancelling (Esc) before step 2 leaves the current agent untouched. If the new install fails after the removal, the tool says so — config & registration are still on disk, run Install agent again once the cause is fixed.
+
+### Re-register agent `(g)`
+Registers the installed agent again with a new token — to move the machine to another customer / tenant or portal, or when it shows offline / unregistered or was deleted in the portal. The agent is **not** reinstalled. Steps follow the official Acronis documentation ([Registering workloads by using a registration token](https://www.acronis.com/en/support/documentation/CyberProtectionService/registering-workloads-registration-token-cli.html), [Unregistering workloads](https://www.acronis.com/en/support/documentation/CyberProtectionService/unregistering-workloads-cli.html), [KB 67492](https://kb.acronis.com/content/67492)):
+1. **Portal** — Datacomm preset or the exact data center address (`https://host`, the URL you see after logging in).
+2. **Registration token** — hidden input, format `XXXX-XXXX-XXXX` checked. Generate it in the portal: *Devices > All devices > Add > Registration token > Generate* (select the customer tenant first; default lifetime 3 days).
+3. One **Yes/No** confirmation.
+4. `RegisterAgent -o unregister` (on failure you can choose to continue), then `RegisterAgent -o register -t cloud -a <address> --token <token>`.
+5. Verification (exit code, `acronis_mms`) and a final verdict: **Re-register completed — registered to …** or **Re-register FAILED**. Apply a protection plan in the portal if the token did not include one.
+
+The token is never written to the logs or the audit trail. `RegisterAgent` only accepts it as an argument, so it is visible in `ps` for the few seconds the command runs.
 
 ### Check services `(s)`
 Active/inactive status for `aakore`, `acronis_mms`, `acronis_schedule`, `acronis_kmod_service` + a health verdict.
@@ -158,14 +170,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.1/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.3.0/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.2.1"
+# readonly VERSION="3.3.0"
 ```
 
 ### From a clone
@@ -180,7 +192,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.2.1/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.3.0/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -267,6 +279,15 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.3.0</b> — NEW: Re-register agent (official Acronis steps)</summary>
+
+* **NEW menu item `g` Re-register agent** — register the installed agent again with a new token (other tenant / portal, offline or deleted machine) **without reinstalling**.
+* Follows the official Acronis documentation: `RegisterAgent -o unregister`, then `RegisterAgent -o register -t cloud -a <data center address> --token <token>` ([register](https://www.acronis.com/en/support/documentation/CyberProtectionService/registering-workloads-registration-token-cli.html), [unregister](https://www.acronis.com/en/support/documentation/CyberProtectionService/unregistering-workloads-cli.html), [KB 67492](https://kb.acronis.com/content/67492)).
+* Token format checked (`XXXX-XXXX-XXXX`), address must be `https://host`, one Yes/No confirmation, Verification + final verdict; the token never appears in logs or the audit trail.
+* Help: new page *Re-register agent*; *Which feature should I use?* moved to key `w`.
+
+</details>
 
 <details><summary><b>3.2.1</b> — FIX: Clean artifacts deleted kept installers without asking</summary>
 
