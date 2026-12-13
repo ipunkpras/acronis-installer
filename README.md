@@ -9,7 +9,7 @@ troubleshoot the Acronis Cyber Protect Agent on any Linux host —
 built for the Datacomm Cloud Business backup portal
 (`cloudbackup.datacomm.co.id`).
 
-[![Version](https://img.shields.io/badge/version-3.1.1-blue.svg)](./installer-acronis.sh)
+[![Version](https://img.shields.io/badge/version-3.1.2-blue.svg)](./installer-acronis.sh)
 [![Bash](https://img.shields.io/badge/bash-4%2B-green.svg)](https://www.gnu.org/software/bash/)
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
@@ -39,7 +39,7 @@ built for the Datacomm Cloud Business backup portal
 ## 📦 Menu Overview
 
 ```
-┌   ACRONIS AGENT TOOLS   v3.1.1
+┌   ACRONIS AGENT TOOLS   v3.1.2
 │  Acronis Cyber Protect agent toolkit · dcloud.co.id · updated Dec 2026
 │
 │  ➜  Host     web01 · 10.0.0.5
@@ -89,7 +89,7 @@ A local file whose name does not match this machine's architecture triggers a wa
 
 ### Uninstall agent `(u)`
 Shows the service summary, then **one Yes/No confirmation**. Yes = **full removal**: agent, config, logs and registration.
-Runs Acronis’ own uninstaller (`-a`), checks its exit code, then verifies `acronis_mms` is really stopped (warns if a reboot may be needed).
+Runs Acronis’ own uninstaller (`-a`), then verifies that `acronis_mms` is stopped and the agent files are gone, and ends with a clear result: **Uninstall completed**, *traces remain* (reboot may be required) or **Uninstall FAILED**.
 Want to keep config & registration? Use **Reinstall agent** instead.
 
 ### Reinstall agent `(e)`
@@ -159,14 +159,14 @@ sudo bash installer-acronis.sh
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.1/installer-acronis.sh
+curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.2/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
 
 ```bash
 grep -m1 'VERSION=' installer-acronis.sh
-# readonly VERSION="3.1.1"
+# readonly VERSION="3.1.2"
 ```
 
 ### From a clone
@@ -181,7 +181,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.1/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.1.2/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
@@ -268,6 +268,23 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>3.1.2</b> — Every feature ends with one clear final result</summary>
+
+Since 3.0.0 several flows just stopped after the spinner's `◇` line, so it was unclear whether the job had finished. Now every feature ends with a **Verification** block where useful and **one final verdict** as the last line:
+
+| Feature | Final verdict |
+|---|---|
+| Uninstall agent | checks `acronis_mms` stopped + agent files removed → **Uninstall completed** / *traces remain (reboot may be required)* / **Uninstall FAILED** |
+| Install agent | checks installer exit code, `acronis_mms`, agent version → **Install completed — agent vX is running** / *finished, but acronis_mms not active* / **Install FAILED** |
+| Reinstall agent | same checks → **Reinstall completed — running again (registration kept)** |
+| Check components | summary: version, registered agents, feature dirs, snapapi — warns when snapapi is not loaded |
+| CVT port checker | one verdict (the 2FA case printed two successes); timeout reported as such |
+| acropsh health check | **acropsh completed — health report: path**; only a report created by *this* run counts (an older report was picked up before); warns when no new report was produced |
+| Clean artifacts | *nothing to clean* instead of "cleaned (0 file(s))" |
+| cli / manual mode | closing `└ Failed. exit N` line on failure too |
+
+</details>
 
 <details><summary><b>3.1.1</b> — FIX: doubled spinner line + Reinstall step counter</summary>
 

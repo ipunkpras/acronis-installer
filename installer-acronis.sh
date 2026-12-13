@@ -1,6 +1,21 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
-readonly VERSION="3.1.1"   # Semantic Versioning: MAJOR.MINOR.PATCH
+readonly VERSION="3.1.2"   # Semantic Versioning: MAJOR.MINOR.PATCH
+# 3.1.2 — every feature now ends with ONE clear final verdict (since 3.0.0
+#   several flows just stopped after the spinner's ◇ line):
+#   - Uninstall: Verification block (acronis_mms stopped? files removed?)
+#     + "Uninstall completed" / "traces remain" / "Uninstall FAILED"
+#   - Install / Reinstall: Verification (exit code, acronis_mms, version)
+#     + "Install completed — agent vX is running" / "Reinstall completed"
+#     / "finished, but acronis_mms not active" / "Install FAILED"
+#   - Check components: summary verdict (version, registered agents,
+#     feature dirs, snapapi) — warns when snapapi is not loaded
+#   - CVT: single verdict (2FA case printed two successes), timeout (124)
+#     reported as such
+#   - acropsh: only a report created by THIS run counts (ls -t picked up
+#     older reports); warns when no new report was produced
+#   - Clean artifacts: "nothing to clean" instead of "cleaned (0 file(s))"
+#   - cli/manual mode: closing "└ Failed. exit N" line on failure too
 # 3.1.1 — FIX: spinner line doubled ("Uninstalling agent ... 0sDone" + a
 #   second spinner line) when the command printed while the spinner redrew
 #   its line. run_bg now captures stdout/stderr in a temp file and shows the
@@ -1112,22 +1127,34 @@ install_run() {
     if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
   fi
 
-  if [[ $rc -eq 0 ]]; then
-    success "Installation completed (exit 0)"
-    log_msg "Installation completed successfully"
-    sleep 5
-    if systemctl is-active --quiet acronis_mms 2>/dev/null; then
-      success "acronis_mms is active"
-      log_msg "acronis_mms active"
-    else
-      warn "acronis_mms not active yet — check: systemctl status acronis_mms (kernel module may need a reboot)"
-      log_msg "WARN: acronis_mms not active after install"
-    fi
-  else
-    error "Installation failed (exit $rc)"
-    ui_line "${DIM}log: $I_LOG${RESET}"
+  # 3.1.2: verification block + ONE final verdict as the last line
+  local what=Install mms_up=0 ver
+  (( REINSTALL )) && what=Reinstall
+  if [[ $rc -ne 0 ]]; then
     log_msg "Installation failed (exit $rc)"
+    ui_section "Verification"
+    ui_line "${RED}${S_CROSS}${RESET} installer exit code $rc"
+    error "${BOLD}$what FAILED${RESET} (installer exit $rc) — see the output above"
+    ui_line "${DIM}full log: $I_LOG${RESET}"
+    rm -rf "$BIN_TMP"
     return "$rc"
+  fi
+  log_msg "Installation completed successfully"
+  sleep 5   # give acronis_mms a moment to come up
+  systemctl is-active --quiet acronis_mms 2>/dev/null && mms_up=1
+  ver=$(agent_version)
+  log_msg "acronis_mms active: $mms_up, version: ${ver:-unknown}"
+  ui_section "Verification"
+  ui_line "${GREEN}${S_CHECK}${RESET} installer exit code 0"
+  if (( mms_up )); then
+    ui_line "${GREEN}${S_CHECK}${RESET} acronis_mms service active"
+  else
+    ui_line "${YELLOW}${S_OFF}${RESET} acronis_mms not active yet ${DIM}(check: systemctl status acronis_mms)${RESET}"
+  fi
+  if [[ -n $ver ]]; then
+    ui_line "${GREEN}${S_CHECK}${RESET} agent version $ver"
+  else
+    ui_line "${YELLOW}${S_OFF}${RESET} agent version not readable"
   fi
 
   # cleanup: delete only THIS installer + its tmp dir, never the folder
@@ -1143,13 +1170,25 @@ install_run() {
   rm -rf "$BIN_TMP"
   if [[ $del == y ]]; then
     rm -f "$I_BIN"
-    success "Installer deleted"
+    ui_line "${GREEN}${S_CHECK}${RESET} installer deleted"
     log_msg "Installer deleted"
   else
-    info "Installer kept: ${DIM}$I_BIN${RESET}"
+    ui_line "${DIM}installer kept: $I_BIN${RESET}"
     log_msg "Installer kept at $I_BIN"
   fi
   log_msg "=== Installation Finished ==="
+
+  ui_bar
+  if (( mms_up )); then
+    if (( REINSTALL )); then
+      success "${BOLD}Reinstall completed${RESET} — Acronis agent${ver:+ v$ver} is running again on $(hostname) (registration kept)"
+    else
+      success "${BOLD}Install completed${RESET} — Acronis agent${ver:+ v$ver} is running on $(hostname)"
+    fi
+  else
+    warn "${BOLD}$what finished${RESET}, but acronis_mms is not active yet — a reboot may be required (kernel module)"
+  fi
+  ui_line "${DIM}log: $I_LOG${RESET}"
   return 0
 }
 
@@ -1163,7 +1202,9 @@ install_agent() {
   if [[ $MODE == gui ]]; then
     pause
   elif (( rc == 0 )); then
-    ui_outro "${GREEN}Done.${RESET} ${DIM}log: $I_LOG${RESET}"
+    ui_outro "${GREEN}Done.${RESET}"
+  else
+    ui_outro "${RED}Failed.${RESET} ${DIM}exit $rc${RESET}"   # 3.1.2: cli/manual closed the rail only on success
   fi
   return "$rc"
 }
@@ -1197,10 +1238,34 @@ uninstall_agent() {
   local rc=$?
   audit "uninstall: uninstaller exit code $rc"
   sleep 2
-  if systemctl is-active --quiet acronis_mms 2>/dev/null; then
-    warn "acronis_mms still active — a reboot may be required"
+
+  # 3.1.2: explicit verification + final verdict (3.0.0 only showed the
+  # spinner's ◇ line — users could not tell the uninstall had finished)
+  local mms_up=0 leftovers=""
+  systemctl is-active --quiet acronis_mms 2>/dev/null && mms_up=1
+  [[ -x $UNINSTALLER ]] && leftovers="$UNINSTALLER"
+  ui_section "Verification"
+  if (( mms_up )); then
+    ui_line "${RED}${S_OFF}${RESET} acronis_mms still active"
   else
-    success "acronis_mms no longer active"
+    ui_line "${GREEN}${S_CHECK}${RESET} acronis_mms service stopped"
+  fi
+  if [[ -n $leftovers ]]; then
+    ui_line "${YELLOW}${S_OFF}${RESET} agent files still present ${DIM}($leftovers)${RESET}"
+  else
+    ui_line "${GREEN}${S_CHECK}${RESET} agent files removed ${DIM}(/usr/lib/Acronis/BackupAndRecovery)${RESET}"
+  fi
+
+  if (( rc != 0 )); then
+    error "Uninstall FAILED (uninstaller exit $rc) — the agent may be partly removed"
+    audit "uninstall: FAILED rc=$rc"
+  elif (( mms_up )) || [[ -n $leftovers ]]; then
+    warn "Uninstall finished, but traces remain — a reboot may be required"
+    audit "uninstall: finished with leftovers (mms_up=$mms_up)"
+  else
+    success "${BOLD}Uninstall completed${RESET} — the Acronis agent was removed from $(hostname)"
+    ui_line "${DIM}Remember to delete this machine from the portal if it should not come back.${RESET}"
+    audit "uninstall: completed"
   fi
   pause
   return "$rc"
@@ -1277,43 +1342,58 @@ check_components() {
   fi
   ui_section "Agent version" "$av"
 
-  local regf=/usr/lib/Acronis/BackupAndRecoveryAgent.reg nm vr
+  local regf=/usr/lib/Acronis/BackupAndRecoveryAgent.reg nm vr regs="" nreg=0
   ui_section "Registered agents"
   if [[ -r $regf ]]; then
-    awk '
+    regs=$(awk '
       /MachineManager\\AgentInfo\\/ { ai=1 }
       ai && /<name>DisplayName<\/name>/ { dn=1 }
       dn && /<value>/ { gsub(/.*<value>|<\/value>.*/,""); name=$0; dn=0 }
       ai && /<name>Version<\/name>/ { vn=1 }
       vn && /<value>/ { gsub(/.*<value>|<\/value>.*/,""); ver=$0; vn=0 }
-      name != "" && ver != "" { print name "\t" ver; name=""; ver=""; ai=0 }' "$regf" | head -20 |
+      name != "" && ver != "" { print name "\t" ver; name=""; ver=""; ai=0 }' "$regf" | head -20)
     while IFS=$'\t' read -r nm vr; do
+      [[ -n $nm ]] || continue
+      nreg=$(( nreg + 1 ))
       printf '%s%s%s  %s%s%s %-32s %s%s%s\n' "$GRAY" "$S_BAR" "$RESET" "$GREEN" "$S_CHECK" "$RESET" "$nm" "$DIM" "$vr" "$RESET"
-    done
+    done <<< "$regs"
+    (( nreg == 0 )) && ui_line "${DIM}registry found, but no agent entries${RESET}"
   else
     ui_line "${DIM}no agent registry found (agent not installed)${RESET}"
   fi
 
-  local f flist=""
+  local f flist="" nfeat=0
   for f in BackupAndRecoveryAgent BackupAndRecovery CPS Schedule CommandLineTool VirtualWare PyTools; do
-    if [[ -d /usr/lib/Acronis/$f ]]; then flist+="${GREEN}${S_CHECK}${RESET} $f  "
+    if [[ -d /usr/lib/Acronis/$f ]]; then flist+="${GREEN}${S_CHECK}${RESET} $f  "; nfeat=$(( nfeat + 1 ))
     else flist+="${RED}${S_CROSS}${RESET} ${DIM}$f${RESET}  "; fi
   done
   ui_section "Feature dirs" "/usr/lib/Acronis"
   ui_line "$flist"
 
+  local snap=missing
   ui_section "Kernel module" "snapapi"
   if lsmod 2>/dev/null | grep -q snapapi; then
     local modver
+    snap=loaded
     modver=$(modinfo snapapi26 2>/dev/null | awk -F': +' '/^version:/{print $2}')
     ui_line "${GREEN}${S_ON}${RESET} loaded in kernel${modver:+ ${DIM}v$modver${RESET}}"
   elif command -v dkms >/dev/null 2>&1 && dkms status 2>/dev/null | grep -qi snapapi; then
+    snap=built
     ui_line "${YELLOW}${S_OFF}${RESET} built via DKMS but not loaded — a reboot may be needed"
   else
     ui_line "${RED}${S_CROSS}${RESET} not loaded — check: lsmod | grep snapapi"
   fi
 
-  audit "components checked"
+  # 3.1.2: one final verdict (the inventory used to end without a summary)
+  ui_bar
+  if [[ $av == "(not installed)" && $nreg -eq 0 ]]; then
+    warn "${BOLD}Component check completed${RESET} — no Acronis agent installed on this machine"
+  elif [[ $snap == loaded ]]; then
+    success "${BOLD}Component check completed${RESET} — agent $av ${S_DOT} $nreg registered agent(s) ${S_DOT} $nfeat/7 feature dirs ${S_DOT} snapapi loaded"
+  else
+    warn "${BOLD}Component check completed${RESET} — agent $av ${S_DOT} $nreg registered agent(s), but snapapi is NOT loaded (backups of volumes will fail; a reboot may be needed)"
+  fi
+  audit "components checked: agent=$av reg=$nreg feat=$nfeat snapapi=$snap"
   pause
 }
 
@@ -1618,17 +1698,19 @@ run_cvt_tool() {
 
   # 2.10.3: CVT exits non-zero (6) when 2FA is enabled and the machine has no
   # cloud auth certificate yet (KB 47678) — port checks still passed.
+  # 3.1.2: exactly ONE final verdict (the 2FA case printed two successes)
+  ui_bar
   if grep -q 'No speed test done' "$output_file" 2>/dev/null; then
-    success "All port checks passed"
-    warn "Speed test skipped by design: 2FA enabled and no cloud certificate yet (KB 47678)"
-    ui_line "${DIM}The speed test runs normally after the first backup (certs are issued during backups)${RESET}"
     rc=0
-  fi
-
-  if [[ $rc -eq 0 ]]; then
-    success "CVT finished"
+    success "${BOLD}CVT completed${RESET} — all port checks passed to $PORTAL_HOST"
+    ui_line "${YELLOW}${S_WARN}${RESET} speed test skipped by design: 2FA enabled and no cloud certificate yet (KB 47678)"
+    ui_line "${DIM}It runs normally after the first backup (certificates are issued during backups).${RESET}"
+  elif [[ $rc -eq 0 ]]; then
+    success "${BOLD}CVT completed${RESET} — port check against $PORTAL_HOST finished (results above)"
+  elif [[ $rc -eq 124 ]]; then
+    error "${BOLD}CVT FAILED${RESET} — timed out after 300 s (no answer / waiting for input)"
   else
-    error "CVT failed (exit $rc)"
+    error "${BOLD}CVT FAILED${RESET} (exit $rc) — see the output above"
   fi
   ui_line "${DIM}log: $output_file${RESET}"
   pause
@@ -1710,7 +1792,8 @@ run_acropsh() {
   # 2.5.3: TMPDIR=OUT_DIR so the HTML report is born inside ~/acronis-installer.
   # 3.0.0: scoped to the python process + subshell cd (was a global export
   # that redirected every later mktemp of the session)
-  local rc=1
+  local rc=1 started
+  started=$(date +%s)
   if [[ -f "$target_dir/main.py" ]]; then
     ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 main.py ); rc=$?
   elif [[ -f "$target_dir/linuxAgentChecks.py" ]]; then
@@ -1720,23 +1803,29 @@ run_acropsh() {
   fi
 
   # 2.3.1: report is created 600 root-owned (mkstemp) — make it readable
-  local report
-  report=$(ls -t "$OUT_DIR"/*-service_summary.html 2>/dev/null | head -n1)
-  [[ -z $report ]] && report=$(ls -t /tmp/*-service_summary.html 2>/dev/null | head -n1)
+  # 3.1.2: only a report created by THIS run counts (ls -t used to pick up
+  # an older report and present it as the result of this run)
+  local report="" moved="" f
+  for f in $(ls -t "$OUT_DIR"/*-service_summary.html /tmp/*-service_summary.html 2>/dev/null); do
+    (( $(stat -c%Y "$f" 2>/dev/null || echo 0) >= started - 1 )) && { report=$f; break; }
+  done
   if [[ -n $report ]]; then
     local ru=${SUDO_USER:-${USER:-root}}
-    local moved="$report"
+    moved="$report"
     [[ $report == "$OUT_DIR"/* ]] || { moved="$OUT_DIR/$(basename "$report")"; mv -f "$report" "$moved"; }
     chmod 644 "$moved"
     getent passwd "$ru" >/dev/null 2>&1 && chown "$ru:" "$moved" 2>/dev/null
-    info "Report (fetchable via SFTP): $moved"
     audit "acropsh report: $moved"
   fi
 
-  if [[ $rc -eq 0 ]]; then
-    success "acropsh finished"
+  ui_bar
+  if [[ $rc -eq 0 && -n $moved ]]; then
+    success "${BOLD}acropsh completed${RESET} — health report: $moved"
+    ui_line "${DIM}fetchable over SFTP without root (chmod 644, owned by ${SUDO_USER:-${USER:-root}})${RESET}"
+  elif [[ $rc -eq 0 ]]; then
+    warn "${BOLD}acropsh completed${RESET}, but no new HTML report was created — check the output above"
   else
-    error "acropsh failed with exit code $rc"
+    error "${BOLD}acropsh FAILED${RESET} (exit $rc)${moved:+ — partial report: $moved}"
   fi
 
   # 3.0.0: keep a manually provided acropsh.zip — it used to be deleted
@@ -1813,7 +1902,12 @@ cleanup() {
   rm -rf "$OUT_DIR/installer-tmp" "$OUT_DIR/cvt_tool" 2>/dev/null
   local f
   for f in ${removed[@]+"${removed[@]}"}; do ui_line "${DIM}removed $f${RESET}"; done
-  success "Artifacts cleaned (${#removed[@]} file(s))"
+  ui_bar
+  if (( ${#removed[@]} > 0 )); then
+    success "${BOLD}Cleanup completed${RESET} — ${#removed[@]} file(s) removed"
+  else
+    success "${BOLD}Cleanup completed${RESET} — nothing to clean, no leftover files found"
+  fi
   pause
 }
 
