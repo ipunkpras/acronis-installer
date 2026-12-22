@@ -497,7 +497,7 @@ ui_confirm() {
   if (( ! UI_TTY )); then
     read -rp "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " _a || _a=''
     _a=${_a:-$_def}
-    [[ $_a =~ ^[Yy] ]] && printf -v "$_var" y || printf -v "$_var" n
+    [[ $_a =~ ^[Yy]([Ee][Ss])?$ ]] && printf -v "$_var" y || printf -v "$_var" n
     return 0
   fi
   ui_cursor_hide
@@ -601,9 +601,190 @@ on_exit() {
     if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
     else rm -rf "$f"; fi
   done
+  for f in ${PRIVATE_DIRS[@]+"${PRIVATE_DIRS[@]}"}; do _drop_private "$f" "${I_PID:-}"; done
 }
 trap on_exit EXIT
 trap 'echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit 130' INT TERM
+
+# Trust checks for a local file that root is about to run. The output dir is
+# in the sudo user's home, so they can always rename it and put another one
+# in its place: checking a PATH and then running that PATH is never safe.
+# So the file is opened once (descriptor 9), the OPEN file is checked, and a
+# verified private copy made from that descriptor is what gets executed.
+# bash cannot open with O_NOFOLLOW: instead the path is lstat-ed first and
+# the opened file must be that same inode.
+# "The sudo user" below is the user whose folder out_dir picked: SUDO_USER, or
+# USER after a plain `su`, which sets no SUDO_USER.
+TRUST_WHY='' TRUST_WARN='' TRUST_UID='' TRUST_SIZE=0
+PRIVATE_DIRS=() COPY_SIZE='' COPY_SHA=''
+_no() { TRUST_WHY=$1; return 1; }
+# uid of that user, 0 if there is none. A bare number is not an account name.
+_trust_uid() {
+  local n=${SUDO_USER:-${USER:-root}} u=0
+  [[ $n =~ ^[0-9]+$ ]] || u=$(id -u -- "$n" 2>/dev/null)
+  [[ $u =~ ^[0-9]+$ ]] || u=0
+  echo "$u"
+}
+_user_name() { local n; n=$(id -un -- "$1" 2>/dev/null) || n="uid $1"; echo "$n"; }
+
+# Second layer: every folder up to / belongs to root or to the sudo user
+# and is not world-writable (group-writable = warning). $2=1 also
+# accepts a root-owned sticky folder (/tmp), only for a file the admin named.
+_trusted_dir() {   # dir [allow_sticky]
+  local d=$1 st=${2:-0} iu p u m
+  TRUST_WARN=''
+  iu=$(_trust_uid)
+  [[ $d == /* ]] || d=$PWD/$d
+  while [[ $d == */ && $d != / ]]; do d=${d%/}; done
+  [[ -L $d ]] && { _no "folder $d is a symlink"; return 1; }
+  p=$d
+  while [[ -n $p ]]; do
+    [[ -L $p && $(stat -c %u -- "$p" 2>/dev/null) != 0 ]] \
+      && { _no "path component $p is a symlink not owned by root"; return 1; }
+    p=${p%/*}
+  done
+  p=$(readlink -f -- "$d") && [[ -d $p ]] || { _no "folder $d not found"; return 1; }
+  while :; do
+    read -r u m < <(stat -c '%u %a' -- "$p" 2>/dev/null) || { _no "cannot check folder $p"; return 1; }
+    [[ $u == 0 || $u == "$iu" ]] || { _no "folder $p belongs to another user ($(_user_name "$u"))"; return 1; }
+    if (( 8#$m & 8#002 )) && ! (( st && u == 0 && (8#$m & 8#1000) )); then
+      _no "folder $p is writable by everyone (mode $m)"; return 1
+    fi
+    (( (8#$m & 8#022) == 8#020 )) && TRUST_WARN="folder $p is writable by its group (mode $m)"
+    [[ $p == / ]] && return 0
+    p=${p%/*}; p=${p:-/}
+  done
+}
+
+# Opens $1 on descriptor 9 and checks the open file: the inode seen before
+# opening, regular, one link, not group/world-writable, owned by root or the
+# sudo user. Sets TRUST_UID / TRUST_SIZE. The caller closes descriptor 9.
+_trust_open() {   # file [allow_sticky]
+  local f=$1 iu before id t u m h s
+  iu=$(_trust_uid)
+  [[ -L $f ]] && { _no "it is a symlink"; return 1; }
+  _trusted_dir "$(dirname -- "$f")" "${2:-0}" || return 1
+  read -r before t < <(stat -c '%d:%i %f' -- "$f" 2>/dev/null) || { _no "it does not exist"; return 1; }
+  (( (16#$t & 16#F000) == 16#8000 )) || { _no "it is not a regular file"; return 1; }
+  # If the folder's owner swaps in a FIFO right here, the open blocks: bash has
+  # no non-blocking open. Nothing is run, and Ctrl-C ends the wait.
+  { exec 9<"$f"; } 2>/dev/null || { _no "it cannot be opened"; return 1; }
+  read -r id t u m h s < <(stat -L -c '%d:%i %f %u %a %h %s' /proc/self/fd/9 2>/dev/null) || id=''
+  if   [[ -z $id || $id != "$before" ]];     then _no "it was replaced while being opened"
+  elif (( (16#$t & 16#F000) != 16#8000 ));   then _no "it is not a regular file"
+  elif [[ $u != 0 && $u != "$iu" ]];         then _no "it belongs to $(_user_name "$u")"
+  elif (( 8#$m & 8#022 ));                   then _no "it is writable by other users (mode $m)"
+  elif [[ $h != 1 ]];                        then _no "it has more than one hard link"
+  else TRUST_UID=$u TRUST_SIZE=$s; return 0; fi
+  exec 9<&-
+  return 1
+}
+_trusted_file() { _trust_open "$@" || return 1; exec 9<&-; }
+
+# Work folder for the copies, in /var/lib because that whole path belongs to
+# root (the output dir can be renamed, /tmp may be mounted noexec). The name
+# holds the PID of this session, so that Clean artifacts in another session
+# leaves it alone. (Keeping a descriptor open instead would leak it into the
+# installer and the services it starts.)
+_private_dir() {   # OUTVAR
+  local _w
+  _w=$(mktemp -d "/var/lib/acronis-installer.$$.XXXXXX") || { _no "cannot create a work folder in /var/lib"; return 1; }
+  PRIVATE_DIRS+=("$_w")
+  printf -v "$1" '%s' "$_w"
+}
+# is a process still running from, or reading, a file in this folder?
+_alive() { [[ -n ${1:-} ]] && readlink "/proc/$1/exe" >/dev/null 2>&1; }   # false for a zombie
+# set +f: the caller may have turned globbing off, and then nothing is found
+_private_busy() { [[ -n $(set +f; find /proc/[0-9]*/exe /proc/[0-9]*/fd -maxdepth 1 -lname "$1/*" -print -quit 2>/dev/null) ]]; }
+# Removes a private folder, but never under a running installer: then a
+# detached waiter removes it as soon as the last process is done with it.
+_drop_private() {   # dir [pid of the installer]
+  local d=$1 pid=${2:-}
+  [[ $d == /var/lib/acronis-installer.* && -d $d ]] || return 0
+  if _alive "$pid" || _private_busy "$d"; then
+    ( trap '' INT TERM HUP
+      sleep 2
+      while _alive "$pid" || _private_busy "$d"; do sleep 2; done
+      rm -rf -- "$d" ) </dev/null >/dev/null 2>&1 &
+    audit "private copy $d still in use, removed when the installer ends"
+    warn "The installer is still running. Its private copy $d"$'\n'"is removed when it ends."
+  else
+    rm -rf -- "$d"
+  fi
+}
+
+# Forget keys typed before a question, until none came for 0.2 s. That covers
+# a held key once it repeats, not one pressed so late that its repeat starts
+# after the question. Depends on stdin only: the output may be piped (| tee).
+# A failed read can also be a typed Ctrl-D, so go on until the read really
+# timed out (status > 128).
+_drain_keys() {
+  local _k _i
+  [[ -t 0 ]] || return 0
+  for (( _i = 0; _i < 10000; _i++ )); do
+    IFS= read -rsn1 -t 0.2 _k
+    (( $? > 128 )) && return 0
+  done
+}
+
+# Is $1 still the copy that _trusted_copy made last?
+_copy_intact() {
+  local u m s sha
+  [[ -f $1 && ! -L $1 && $(stat -c '%u %a' -- "${1%/*}" 2>/dev/null) == '0 700' ]] || return 1
+  read -r u m s < <(stat -c '%u %a %s' -- "$1" 2>/dev/null) || return 1
+  sha=$(sha256sum < "$1" 2>/dev/null)
+  [[ $u == 0 && $m == 700 && $s == "$COPY_SIZE" && ${sha%% *} == "$COPY_SHA" ]]
+}
+
+# Checks $1 and sets OUTVAR to a verified private copy. Second argument:
+#   root    only root-owned files (cli mode: nobody can be asked)
+#   ask     a file of the sudo user needs a Yes first
+#   always  needs a Yes whoever owns it
+# Returns 1 = refused (TRUST_WHY), 2 = the user did not say Yes.
+_trusted_copy() {   # file root|ask|always OUTVAR [allow_sticky]
+  local _src=$1 _who=$2 _var=$3 _dir _dst _sha _chk _u _m _s _free _need _ok=n
+  _trust_open "$_src" "${4:-0}" || return 1
+  if [[ $TRUST_UID != 0 && $_who == root ]]; then
+    exec 9<&-; _no "it belongs to $(_user_name "$TRUST_UID"), cli mode only runs files owned by root"; return 1
+  fi
+  [[ -n $TRUST_WARN ]] && warn "$TRUST_WARN"
+  _need=$(( TRUST_SIZE / 1024 + 102400 ))   # KB: file + 100 MB margin
+  _free=$(df -Pk /var/lib 2>/dev/null | awk 'NR==2 {print $4}')
+  if [[ ! $_free =~ ^[0-9]+$ ]] || (( _free < _need )); then
+    exec 9<&-
+    _no "not enough free space in /var/lib: $(( _need / 1024 )) MB needed, $(( ${_free:-0} / 1024 )) MB free"; return 1
+  fi
+  ui_line "${DIM}calculating SHA-256 ...${RESET}"
+  _sha=$(sha256sum < /proc/self/fd/9); _sha=${_sha%% *}
+  [[ ${#_sha} == 64 ]] || { exec 9<&-; _no "its checksum cannot be calculated"; return 1; }
+  if [[ $_who == always || $TRUST_UID != 0 ]]; then
+    warn "Check this file. It will run as root."
+    ui_line "file     $(printf '%q' "$_src")"
+    ui_line "owner    $(_user_name "$TRUST_UID")"
+    ui_line "size     $(_ui_human "$TRUST_SIZE") ($TRUST_SIZE bytes)"
+    ui_line "SHA-256  $_sha"
+    _drain_keys   # a key pressed during the checksum is not an answer
+    ui_confirm _ok "Run this file as root?" n
+    if [[ $_ok != y ]]; then exec 9<&-; _no "not confirmed"; return 2; fi
+    audit "confirmed: $_src owner=$TRUST_UID sha256=$_sha"
+  fi
+  _private_dir _dir || { exec 9<&-; return 1; }
+  _dst="$_dir/$(basename -- "$_src")"
+  cat <&9 > "$_dst" 2>/dev/null; _chk=$?
+  exec 9<&-
+  if (( _chk != 0 )); then rm -rf -- "$_dir"; _no "copying it to /var/lib failed"; return 1; fi
+  chmod 700 "$_dst"
+  read -r _u _m _s < <(stat -c '%u %a %s' -- "$_dst")
+  _chk=$(sha256sum < "$_dst"); _chk=${_chk%% *}
+  if [[ $_u != 0 || $_m != 700 || $_s != "$TRUST_SIZE" || $_chk != "$_sha" ]]; then
+    rm -rf -- "$_dir"; _no "it changed while being copied"; return 1
+  fi
+  COPY_SIZE=$_s COPY_SHA=$_chk
+  printf -v "$_var" '%s' "$_dst"
+}
+trust_hint() {
+  ui_line "${DIM}fix: sudo cp <your file> $OUT_DIR/ under a new name (then it belongs to root)${RESET}"
+}
 
 # 2.4.0: persistent audit trail — every action + result lands in one log
 AUDIT_LOG="/var/log/acronis-tools-$(hostname).log"   # root copy (2.5.1)
@@ -838,9 +1019,13 @@ download() {
 #   install_run     — execute the .bin, verify, clean up
 # Reinstall runs prepare BEFORE removing the old agent, so a cancel or a
 # failed download never leaves the host without an agent.
-I_LOG='' I_BIN='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
+I_LOG='' I_BIN='' I_RUN='' I_PID='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
 REINSTALL=0
 UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
+
+# I_BIN = the installer file the user sees. I_RUN = what is executed: the
+# private copy of a local file, or the download itself.
+drop_run_copy() { [[ -n $I_RUN && $I_RUN != "$I_BIN" ]] && _drop_private "${I_RUN%/*}" "$I_PID"; I_RUN=''; return 0; }
 
 log_msg() { [[ -n $I_LOG ]] && echo -e "[$(date '+%F %T')] $*" >> "$I_LOG"; return 0; }
 
@@ -855,18 +1040,23 @@ arch_pattern() {
 }
 
 # 3.1.0: agent installers already on this machine — ~/acronis-installer,
-# $TMP_DIR, the directory the script was started from and /tmp.
-# Newest first, de-duplicated; tiny/partial files (< 1 MB) are ignored.
+# $TMP_DIR and the directory the script was started from. Never /tmp: any
+# local user can write there. Newest first, each folder once; tiny/partial
+# files (< 1 MB) are ignored. The caller checks every hit (_trusted_file).
 find_local_installers() {
-  local d
-  for d in "$OUT_DIR" "${TMP_DIR:-}" "$PWD" /tmp; do
+  local d r seen='|'
+  for d in "$OUT_DIR" "${TMP_DIR:-}" "$PWD"; do
     [[ -n $d && -d $d ]] || continue
-    find "$d" -maxdepth 1 -type f -iname '*AgentFor*Linux*.bin' -size +1M -printf '%T@ %p\n' 2>/dev/null
-  done | sort -rn | cut -d' ' -f2- | xargs -r -d '\n' readlink -f | awk '!seen[$0]++'
+    r=$(readlink -f -- "$d")
+    [[ $seen == *"|$r|"* ]] && continue
+    seen+="$r|"
+    find "${d%/}/" -maxdepth 1 \( -type f -size +1M -o -type l \) -iname '*AgentFor*Linux*.bin' -printf '%T@ %p\n' 2>/dev/null
+  done | sort -rn | cut -d' ' -f2-
 }
 
 install_prepare() {
   I_LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
+  drop_run_copy
   I_BIN='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
   I_TMP=${TMP_DIR:-$OUT_DIR}
   mkdir -p "$I_TMP"
@@ -875,32 +1065,50 @@ install_prepare() {
   log_msg "=== Acronis Agent $( (( REINSTALL )) && echo Reinstall || echo Installation ) Started (mode $MODE) ==="
   info "Install log: ${DIM}$I_LOG${RESET}"
 
-  local f sel pat
-  local -a locals=()
+  local f sel pat sticky=0
+  local -a locals=() found=()
 
   # 1. installer source (3.1.0): local file or portal download
   step "Installer source"
   if [[ $MODE == cli ]]; then
     if [[ -n ${ACRONIS_BIN:-} ]]; then
       [[ -f $ACRONIS_BIN ]] || { error "ACRONIS_BIN not found: $ACRONIS_BIN"; log_msg "ERROR: ACRONIS_BIN missing"; return 1; }
-      I_BIN=$(readlink -f "$ACRONIS_BIN")
+      I_BIN=$ACRONIS_BIN; [[ $I_BIN == /* ]] || I_BIN=$PWD/$I_BIN
+      sticky=1   # named by the admin: a root-owned file in /tmp is fine
       info "Local installer (ACRONIS_BIN): $I_BIN"
     else
       info "Download from the portal ${DIM}(ACRONIS_BIN=/path/file.bin uses a local installer)${RESET}"
     fi
   else
-    mapfile -t locals < <(find_local_installers)
+    mapfile -t found < <(find_local_installers)
+    local -a userown=()
+    local rejected=0 def
+    for f in ${found[@]+"${found[@]}"}; do
+      if _trusted_file "$f"; then
+        if [[ $TRUST_UID == 0 ]]; then locals+=("$f"); else userown+=("$f"); fi
+        continue
+      fi
+      rejected=$(( rejected + 1 ))
+      warn "Installer ignored: $(printf '%q' "$f")"
+      ui_line "${DIM}reason: $TRUST_WHY${RESET}"
+      log_msg "Installer ignored: $f ($TRUST_WHY)"
+    done
+    (( rejected )) && trust_hint
+    # preselected: the newest root-owned file, else the download — never a
+    # file of the sudo user
+    def=0; (( ${#locals[@]} == 0 )) && def=${#userown[@]}
+    locals+=(${userown[@]+"${userown[@]}"})
     if (( ${#locals[@]} > 0 )); then
       local -a sopts=()
       for f in "${locals[@]}"; do
-        sopts+=("|$(basename "$f")|$(_ui_human "$(stat -c%s "$f")") ${S_DOT} $(date -r "$f" '+%d %b %Y %H:%M') ${S_DOT} $(dirname "$f")")
+        sopts+=("|$(basename "$f")|$([[ $(stat -c%u "$f") == 0 ]] || echo "not owned by root, asks first ${S_DOT} ")$(_ui_human "$(stat -c%s "$f")") ${S_DOT} $(date -r "$f" '+%d %b %Y %H:%M') ${S_DOT} $(dirname "$f")")
       done
       sopts+=("|Download from portal|choose portal + version, fetch a fresh installer")
-      ui_select sel "Found ${#locals[@]} installer(s) on this machine — use one?" 0 "${sopts[@]}" \
+      ui_select sel "Found ${#locals[@]} installer(s) on this machine — use one?" "$def" "${sopts[@]}" \
         || { warn "Install cancelled"; return 1; }
       (( sel < ${#locals[@]} )) && I_BIN=${locals[$sel]}
     else
-      ui_line "${DIM}no installer found in $OUT_DIR, $PWD or /tmp — downloading from the portal${RESET}"
+      ui_line "${DIM}no usable installer in $OUT_DIR or $PWD — downloading from the portal${RESET}"
     fi
   fi
 
@@ -917,8 +1125,19 @@ install_prepare() {
         [[ $anyway == y ]] || { warn "Install cancelled"; return 1; }
       fi
     fi
-    chmod +x "$I_BIN" 2>/dev/null
-    [[ -x $I_BIN ]] || { error "$I_BIN is not executable"; return 1; }
+    local who=ask trc; [[ $MODE == cli ]] && who=root
+    _trusted_copy "$I_BIN" "$who" I_RUN "$sticky"; trc=$?
+    if (( trc == 2 )); then
+      warn "Install cancelled — the file was not run"; audit "install: not confirmed $I_BIN"; return 1
+    elif (( trc != 0 )); then
+      error "Installer refused: $I_BIN"
+      ui_line "reason: $TRUST_WHY"
+      trust_hint
+      log_msg "ERROR: installer refused: $TRUST_WHY"
+      audit "install: refused $I_BIN ($TRUST_WHY)"
+      return 1
+    fi
+    [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
     success "Using local installer: $(basename "$I_BIN") ${DIM}($(_ui_human "$(stat -c%s "$I_BIN")"))${RESET}"
     log_msg "Installer: local $I_BIN"
     audit "install: local installer $I_BIN"
@@ -1049,6 +1268,7 @@ install_prepare() {
     log_msg "Downloading $BASE_URL/$match -> $I_BIN"
     if download "$BASE_URL/$match" "$I_BIN" "Downloading $match"; then
       log_msg "Download completed ($(stat -c%s "$I_BIN") bytes)"
+      I_RUN=$I_BIN
     else
       error "Download failed (network / 404 / size mismatch)"
       log_msg "Download failed"
@@ -1079,7 +1299,7 @@ install_prepare() {
   if [[ $MODE == manual ]]; then
     ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
   else
-    mapfile -t comps < <("$I_BIN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+    mapfile -t comps < <("$I_RUN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
   fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
@@ -1150,12 +1370,13 @@ install_run() {
   if [[ $MODE == manual ]]; then
     # 2.9.2: the installer's TUI wizard needs a REAL terminal (no pipe)
     info "Starting the Acronis setup wizard ..."
-    "$I_BIN" "${args[@]}"
+    "$I_RUN" "${args[@]}"
     rc=$?
   else
     info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    "$I_BIN" "${args[@]}" > >(tee -a "$I_LOG" | ui_pipe) 2>&1 &
-    local pid=$! t0=$SECONDS last=$SECONDS el
+    "$I_RUN" "${args[@]}" > >(tee -a "$I_LOG" | ui_pipe) 2>&1 &
+    I_PID=$!
+    local pid=$I_PID t0=$SECONDS last=$SECONDS el
     # poll every 1s, heartbeat line every 30s
     while kill -0 "$pid" 2>/dev/null; do
       sleep 1
@@ -1168,6 +1389,8 @@ install_run() {
     rc=$?
     sleep 0.3   # let the output pipe drain before the verdict
   fi
+  I_PID=''
+  drop_run_copy
 
   if [[ -f $OPTFILE ]]; then
     if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
@@ -1243,6 +1466,7 @@ install_agent() {
   if install_prepare; then
     install_run; rc=$?
   else
+    drop_run_copy
     rc=1
   fi
   if [[ $MODE == gui ]]; then
@@ -1344,9 +1568,20 @@ reinstall_agent() {
 
   REINSTALL=1
   if ! install_prepare; then
-    REINSTALL=0; I_TOKEN=''
+    REINSTALL=0; I_TOKEN=''; drop_run_copy
     warn "Reinstall stopped — the current agent was not touched."
     audit "reinstall: aborted before uninstall"
+    pause
+    return 1
+  fi
+
+  # The questions can take long: without an installer the machine would end up
+  # with no agent, so check the private copy again before removing anything.
+  if [[ $I_RUN != "$I_BIN" ]] && ! _copy_intact "$I_RUN"; then
+    REINSTALL=0; I_TOKEN=''; drop_run_copy
+    error "The private copy of the installer is gone or has changed"
+    warn "Reinstall stopped — the current agent was not touched. Run it again."
+    audit "reinstall: aborted before uninstall (private copy gone or changed)"
     pause
     return 1
   fi
@@ -1357,7 +1592,7 @@ reinstall_agent() {
   audit "reinstall: uninstall --no-purge exit $rc"
   log_msg "Uninstall --no-purge exit $rc"
   if (( rc != 0 )); then
-    REINSTALL=0; I_TOKEN=''
+    REINSTALL=0; I_TOKEN=''; drop_run_copy
     error "Uninstall failed — reinstall aborted (check: systemctl status acronis_mms)"
     pause
     return "$rc"
@@ -2325,7 +2560,8 @@ help_topic() {
             "Log and installer: ~/acronis-installer/"
      _h_sec "Tips"
      _h_tip "Do not press Ctrl-C while the installer runs." \
-            "Copy the .bin to ~/acronis-installer/ first to skip the download."
+            "Skip the download: sudo cp the .bin to ~/acronis-installer/ first." \
+            "  (a file that belongs to you needs an extra Yes)"
      ;;
   u) _h_page "Uninstall agent" u
      _h_sec "What it does";   _h_txt "Removes the agent COMPLETELY: program, config, logs and registration."
@@ -2589,6 +2825,12 @@ cleanup() {
       find /tmp -maxdepth 1 -type f \( $pat \) 2>/dev/null
       find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) 2>/dev/null
       find "$OUT_DIR" -maxdepth 1 -name '.cvt_in.*' 2>/dev/null
+      # private copies left by kill -9: older than an hour, not in use, and
+      # the session that made them (PID in the name) is gone
+      find /var/lib -maxdepth 1 -type d -name 'acronis-installer.*.??????' -mmin +60 2>/dev/null \
+        | while IFS= read -r f; do
+            p=${f%.*}; _alive "${p##*.}" || _private_busy "$f" || printf '%s\n' "$f"
+          done
     } | sort -u)
   # 2. installer files — kept on purpose for reuse, so asked separately.
   #    /tmp is included because 2.x downloaded there; default answer is No,
@@ -2690,9 +2932,21 @@ manual_install() {
   local BIN_HINT=${ACRONIS_BIN:-}
   if [[ -n $BIN_HINT && -f $BIN_HINT ]]; then
     info "Using provided .bin: $BIN_HINT (ACRONIS_BIN)"
+    local rc
+    _trusted_copy "$BIN_HINT" ask I_RUN 1; rc=$?
+    if (( rc == 2 )); then warn "Cancelled — the file was not run"; return 1; fi
+    if (( rc != 0 )); then
+      error "Installer refused: $BIN_HINT"
+      ui_line "reason: $TRUST_WHY"
+      trust_hint
+      audit "manual mode: refused $BIN_HINT ($TRUST_WHY)"
+      return 1
+    fi
+    [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
     audit "manual mode: direct .bin $BIN_HINT"
-    "$BIN_HINT"
-    return $?
+    "$I_RUN"; rc=$?
+    drop_run_copy
+    return "$rc"
   fi
   MODE=manual
   install_agent
