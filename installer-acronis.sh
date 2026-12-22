@@ -2084,27 +2084,32 @@ collect_service_logs() {
 # 2.9.15: ship all tool outputs (logs + sysinfo reports) to another host via
 # SCP as one tarball. Acronis installer .bin files are NEVER included.
 transfer_outputs() {
-  local host user path port tarball staging n files sz pw rc
-  local -a list=()
+  local host user path port tarball staging n f sz pw rc
+  local -a list=() show=()
   info "Sends tool logs + sysinfo reports to another host via SCP."
   ui_line "${DIM}Installer .bin files are never included.${RESET}"
 
-  # 2.9.18: legacy acropsh reports (v2.5.3-, born in /tmp) copied in first
-  find /tmp -maxdepth 1 -name '*-service_summary.html' -exec cp -f {} "$OUT_DIR"/ \; 2>/dev/null
-  files=$(find "$OUT_DIR" -maxdepth 1 \
-    \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' \
-       -o -name 'backup_traffic_*.log' -o -name 'acronis-install-*.log' \
-       -o -name '*-service_summary.html' -o -name 'system_report_*' -o -name 'service_logs_*.tar.gz' \) -print 2>/dev/null | sort)
-  if [[ -z $files ]]; then
+  # Only regular files and folders of the output dir, never /tmp. Names are
+  # handled NUL-separated and start with ./, so none can act as an option.
+  while IFS= read -r -d '' f; do list+=("$f"); done < <(
+    cd "$OUT_DIR" && find . -maxdepth 1 \( -type f -o -type d \) \
+      \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' \
+         -o -name 'backup_traffic_*.log' -o -name 'acronis-install-*.log' \
+         -o -name '*-service_summary.html' -o -name 'system_report_*' -o -name 'service_logs_*.tar.gz' \) \
+      -print0 2>/dev/null | sort -z)
+  n=${#list[@]}
+  if (( n == 0 )); then
     error "No output files found in $OUT_DIR"
     ui_line "${DIM}Run the tools first (CVT / acropsh / Collect sysinfo)${RESET}"
     pause
     return 1
   fi
-  n=$(printf '%s\n' "$files" | grep -c .)
-  mapfile -t list < <(printf '%s\n' "$files" | sed "s|^$OUT_DIR/|${DIM}|; s|\$|${RESET}|" | head -12)
-  (( n > 12 )) && list+=("${DIM}... and $((n - 12)) more${RESET}")
-  ui_note "Found $n item(s)" "${list[@]}"
+  for f in "${list[@]:0:12}"; do
+    f=${f#./}; [[ $f == *[[:cntrl:]]* ]] && f=$(printf '%q' "$f")
+    show+=("${DIM}$f${RESET}")
+  done
+  (( n > 12 )) && show+=("${DIM}... and $((n - 12)) more${RESET}")
+  ui_note "Found $n item(s)" "${show[@]}"
 
   ui_text host "Destination host (IP/FQDN)" "" 1 || { warn "Cancelled"; pause; return 1; }
   ui_text user "SSH user" "root" || { warn "Cancelled"; pause; return 1; }
@@ -2123,14 +2128,21 @@ transfer_outputs() {
   # stage one tarball (keeps names/timestamps, single scp round-trip)
   staging=$(mktemp -d); CLEANUP_FILES+=("$staging")
   tarball="acronis-outputs_$(hostname)_$(date +%Y%m%d_%H%M%S).tar.gz"
-  # shellcheck disable=SC2086  # word-splitting intended: one path per line
-  tar -cf "$staging/bundle.tar" -C "$OUT_DIR" $(printf '%s\n' "$files" | xargs -n1 basename) 2>/dev/null
+  # --no-unquote: tar 1.26 (EL7) otherwise mangles names with a backslash.
+  # Exit 1 = a log changed while being read (fine); 2 = files are missing.
+  printf '%s\0' "${list[@]}" \
+    | tar -cf "$staging/bundle.tar" -C "$OUT_DIR" --no-unquote --null -T - 2>/dev/null
+  rc=$?
+  if (( rc > 1 )); then
+    error "Packing the files failed (tar exit $rc) — nothing was sent"
+    rm -rf "$staging"; pause; return 1
+  fi
   [[ -r $AUDIT_LOG ]] && tar -rf "$staging/bundle.tar" -C "$(dirname "$AUDIT_LOG")" "$(basename "$AUDIT_LOG")" 2>/dev/null
   gzip -c "$staging/bundle.tar" > "$staging/$tarball"
   rm -f "$staging/bundle.tar"
   sz=$(du -h "$staging/$tarball" | cut -f1)
-  mapfile -t list < <(tar -tzf "$staging/$tarball" | head -12 | sed "s|^|${DIM}|; s|\$|${RESET}|")
-  ui_note "Tarball $tarball" "${list[@]}" "${DIM}size: $sz${RESET}"
+  mapfile -t show < <(tar -tzf "$staging/$tarball" | head -12 | sed "s|^|${DIM}|; s|\$|${RESET}|")
+  ui_note "Tarball $tarball" "${show[@]}" "${DIM}size: $sz${RESET}"
 
   ui_password pw "Password for $user@$host" 0 "leave empty to use SSH key authentication" || pw=""
 
@@ -2485,13 +2497,12 @@ run_acropsh() {
   # 3.1.2: only a report created by THIS run counts (ls -t used to pick up
   # an older report and present it as the result of this run)
   local report="" moved="" f
-  for f in $(ls -t "$OUT_DIR"/*-service_summary.html /tmp/*-service_summary.html 2>/dev/null); do
+  for f in $(ls -t "$OUT_DIR"/*-service_summary.html 2>/dev/null); do
     (( $(stat -c%Y "$f" 2>/dev/null || echo 0) >= started - 1 )) && { report=$f; break; }
   done
   if [[ -n $report ]]; then
     local ru=${SUDO_USER:-${USER:-root}}
     moved="$report"
-    [[ $report == "$OUT_DIR"/* ]] || { moved="$OUT_DIR/$(basename "$report")"; mv -f "$report" "$moved"; }
     chmod 644 "$moved"
     getent passwd "$ru" >/dev/null 2>&1 && chown "$ru:" "$moved" 2>/dev/null
     audit "acropsh report: $moved"

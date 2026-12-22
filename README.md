@@ -305,6 +305,16 @@ Behavior: missing token / unknown version / bad component → clean error messag
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 
+<details><summary><b>Unreleased</b> — SECURITY: untrusted files are no longer run or packed as root</summary>
+
+* **Installer**: `/tmp` is no longer searched. A local installer or `ACRONIS_BIN` must pass an ownership and permission check and runs from a verified private copy in `/var/lib/acronis-installer.*`. A file that belongs to the user who ran `sudo` or plain `su` needs a Yes (default No). In `cli` mode `ACRONIS_BIN` must belong to root.
+* **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run.
+* **acropsh**: `/tmp/acropsh.zip` is no longer used. `~/acronis-installer/acropsh.zip` gets the same check and always needs a Yes (default No).
+* **Transfer outputs**: packs only files from `~/acronis-installer/`; old acropsh reports in `/tmp` are no longer collected. File names with spaces, quotes or a leading `-` are kept and can never act as `tar` options. If packing fails, nothing is sent.
+* Without a terminal, only `y` or `yes` now counts as Yes.
+
+</details>
+
 <details><summary><b>3.4.0</b> — NEW: Collect service logs</summary>
 
 * **NEW menu item `l` Collect service logs** — the agent's service logs of a time range (24 h / 3 days / 7 days / all) in one `service_logs_<host>_<timestamp>.tar.gz`, with an on-screen **Findings** summary: stopped services, snapapi not loaded, portal unreachable, `/var` low on space, clock not synchronized, ERROR/FATAL lines per log.
