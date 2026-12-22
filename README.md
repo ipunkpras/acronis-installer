@@ -14,7 +14,7 @@ built for the Datacomm Cloud Business backup portal
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
 
-**Quick start →** `sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"`
+**Quick start →** `sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"`
 
 </div>
 
@@ -169,7 +169,7 @@ Built-in guide: pick a topic from a one-screen list (same letters as the menu). 
 ### One-liner (recommended — no download, no git clone)
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"
 ```
 
 ### Download with curl (no git clone)
@@ -177,14 +177,14 @@ sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-
 Grab the script, keep it on the host, reuse it any time:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh
+curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh
 sudo bash installer-acronis.sh
 ```
 
 Pin to the current release instead of `main`:
 
 ```bash
-curl -fsSLkO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh
+curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh
 ```
 
 After downloading, verify you actually run the version you expect:
@@ -206,7 +206,7 @@ sudo bash installer-acronis.sh
 <summary>📎 Run a pinned version as one-liner (tag)</summary>
 
 ```bash
-sudo bash -c "$(curl -fsSLk https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh)"
+sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh)"
 ```
 
 See [Releases](../../tags) for all tags.
