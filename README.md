@@ -133,8 +133,8 @@ Agent version, registered agents with versions, feature directories under `/usr/
 
 ### acropsh health check `(a)`
 Downloads and runs the official Acronis Linux agent health check (`main.py` / `linuxAgentChecks.py`). The HTML report lands in
-`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, save the zip manually as
-`~/acronis-installer/acropsh.zip` and rerun — the manual zip is kept for later runs. Needs `python3`.
+`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, download the zip in a browser, copy it with
+`sudo cp <zip> ~/acronis-installer/acropsh.zip` (remove an old `acropsh.zip` first) and rerun. It is checked like a local installer (see *Which local files are accepted*), and you are always asked before it runs (default No). `/tmp/acropsh.zip` is no longer used. The manual zip is kept for later runs. Needs `python3`.
 
 ### CVT port checker `(c)`
 Downloads and runs the **MSP Port Checker** to verify every required port to `cloudbackup.datacomm.co.id`.

@@ -2391,7 +2391,7 @@ run_acropsh() {
   local cookiejar; cookiejar=$(mktemp); CLEANUP_FILES+=("$cookiejar")
   local zip_file="$OUT_DIR/acropsh_$(date +%s).zip"
   local extract_dir="$OUT_DIR/acropsh_x_$(date +%s)"
-  local downloaded=1 code
+  local downloaded=1 code copy=''   # copy: checked private copy of a manual zip
 
   command -v python3 >/dev/null 2>&1 || { error "python3 not found — acropsh needs Python 3"; pause; return 1; }
 
@@ -2406,25 +2406,37 @@ run_acropsh() {
   if [[ $code -ne 0 ]]; then
     rm -f "$zip_file"
     downloaded=0
-    if [[ -f "$OUT_DIR/acropsh.zip" ]]; then
-      zip_file="$OUT_DIR/acropsh.zip"
-      info "Using $OUT_DIR/acropsh.zip (manual download)"
-    elif [[ -f /tmp/acropsh.zip ]]; then
-      zip_file=/tmp/acropsh.zip
-      info "Using /tmp/acropsh.zip (manual download, legacy path)"
-    else
-      error "Download failed (SharePoint link requires auth / expired)"
-      ui_line "${DIM}Workaround: download it in a browser, save as $OUT_DIR/acropsh.zip, rerun this item.${RESET}"
-      pause
-      return 1
+    zip_file="$OUT_DIR/acropsh.zip"
+    error "Download failed (SharePoint link requires auth / expired)"
+    if [[ ! -e $zip_file && ! -L $zip_file ]]; then
+      ui_line "${DIM}Workaround: download it in a browser, then: sudo cp <the zip> $zip_file${RESET}"
+      ui_line "${DIM}and run this item again.${RESET}"
+      pause; return 1
     fi
+    # A manual zip is checked like a local installer and always needs a Yes.
+    # Its scripts run as root, so it is unpacked in a root-only folder.
+    info "Found a manually saved $zip_file"
+    _trusted_copy "$zip_file" always copy; code=$?
+    if (( code == 2 )); then
+      info "acropsh cancelled — nothing was run"; audit "acropsh: manual zip not confirmed"
+      pause; return 1
+    elif (( code != 0 )); then
+      error "Refused: $zip_file"
+      ui_line "reason: ${TRUST_WHY:-it could not be checked}"
+      ui_line "${DIM}fix: remove it, then: sudo cp <the zip> $zip_file${RESET}"
+      audit "acropsh: refused $zip_file (${TRUST_WHY:-not checked})"
+      pause; return 1
+    fi
+    zip_file=$copy
+    extract_dir="${copy%/*}/x"
   fi
 
-  check_and_install_unzip || { pause; return 1; }
+  check_and_install_unzip || { [[ -n $copy ]] && _drop_private "${copy%/*}"; pause; return 1; }
   # 3.0.0: validate with unzip itself (`file` is missing on minimal images)
   if ! unzip -tq "$zip_file" >/dev/null 2>&1; then
     error "$(basename "$zip_file") is not a valid ZIP"
     (( downloaded )) && rm -f "$zip_file"
+    [[ -n $copy ]] && _drop_private "${copy%/*}"
     pause
     return 1
   fi
@@ -2435,6 +2447,7 @@ run_acropsh() {
     error "Failed to extract ZIP"
     (( downloaded )) && rm -f "$zip_file"
     rm -rf "$extract_dir"
+    [[ -n $copy ]] && _drop_private "${copy%/*}"
     pause
     return 1
   fi
@@ -2448,6 +2461,7 @@ run_acropsh() {
       error "Unexpected folder structure. Extract contents:"
       find "$extract_dir" -type f | head -10 | ui_pipe
       rm -rf "$extract_dir"
+      [[ -n $copy ]] && _drop_private "${copy%/*}"
       pause
       return 1
     fi
@@ -2497,6 +2511,7 @@ run_acropsh() {
   # after every run, forcing a new browser download each time
   (( downloaded )) && rm -f "$zip_file"
   rm -rf "$extract_dir"
+  [[ -n $copy ]] && _drop_private "${copy%/*}"
   pause
   return "$rc"
 }
@@ -2644,8 +2659,8 @@ help_topic() {
      _h_txt "${GREEN}${S_OK}${RESET} \"acropsh completed — health report: <path>\"" \
             "Report: ~/acronis-installer/*-service_summary.html (readable over SFTP)"
      _h_sec "Tips"
-     _h_tip "Download blocked? Get the zip in a browser, save it as" \
-            "  ~/acronis-installer/acropsh.zip and run this item again."
+     _h_tip "Download blocked? Get the zip in a browser, sudo cp it to" \
+            "  ~/acronis-installer/acropsh.zip, run this again, answer Yes."
      ;;
   c) _h_page "CVT port checker" c
      _h_sec "What it does";   _h_txt "Tests every network port the agent needs to reach the portal."
