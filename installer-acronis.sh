@@ -709,8 +709,8 @@ _drop_private() {   # dir [pid of the installer]
       sleep 2
       while _alive "$pid" || _private_busy "$d"; do sleep 2; done
       rm -rf -- "$d" ) </dev/null >/dev/null 2>&1 &
-    audit "private copy $d still in use, removed when the installer ends"
-    warn "The installer is still running. Its private copy $d"$'\n'"is removed when it ends."
+    audit "private folder $d still in use, removed when its program ends"
+    warn "A program is still running in the private folder $d"$'\n'"The folder is removed when it ends."
   else
     rm -rf -- "$d"
   fi
@@ -2477,40 +2477,57 @@ run_backup_traffic_debug() {
 
 ##############  CVT TOOL  #####################
 run_cvt_tool() {
-  local output_file="$OUT_DIR/cvt_$(hostname)_$(date +%F).log"
+  local w rc
+  # CVT runs as root and reads the portal password: download, program, password
+  # pipe and output stay in a private folder, the output folder gets the log.
+  if ! _room 0 100 || ! _private_dir w; then error "CVT not started: $TRUST_WHY"; pause; return 1; fi
+  _run_cvt "$w"; rc=$?
+  _drop_private "$w"
+  pause
+  return "$rc"
+}
 
-  if ! download "https://dl.acronis.com/u/support/KB/Linux64.zip" "$OUT_DIR/Linux64.zip" "Downloading CVT"; then
+_run_cvt() {   # private folder
+  local w=$1 log; log="cvt_$(hostname)_$(date +%F).log"
+  local output_file="$w/cvt.log" exe="$w/cvt_tool/msp_port_checker_packed.exe"
+
+  if ! download "https://dl.acronis.com/u/support/KB/Linux64.zip" "$w/Linux64.zip" "Downloading CVT"; then
     error "CVT download failed (network?)"
-    pause
     return 1
   fi
-  check_and_install_unzip || { pause; return 1; }
-  rm -rf "$OUT_DIR/cvt_tool"
-  unzip -q -o "$OUT_DIR/Linux64.zip" -d "$OUT_DIR/cvt_tool" || { error "unzip failed"; pause; return 1; }
-  chmod +x "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe"
+  check_and_install_unzip || return 1
+  if ! unzip -tq "$w/Linux64.zip" >/dev/null 2>&1 || ! unzip -q -o "$w/Linux64.zip" -d "$w/cvt_tool"; then
+    error "unzip failed"; return 1
+  fi
+  [[ -f $exe && ! -L $exe ]] || { error "CVT not found in the downloaded ZIP"; return 1; }
+  chmod 700 "$exe"
+  [[ -x $exe ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
 
   info "Enter your ${BOLD}Acronis portal${RESET} credentials ($PORTAL_HOST)"
   local LOGIN PASSWORD
-  ui_text LOGIN "Portal login" "" 1 || { warn "Cancelled"; pause; return 1; }
+  ui_text LOGIN "Portal login" "" 1 || { warn "Cancelled"; return 1; }
   # 2.2.1: the packed CVT binary re-enables tty echo on its own prompt —
   # bash reads the password hidden and feeds it to CVT's stdin instead.
-  ui_password PASSWORD "Password" 1 "input hidden" || { warn "Cancelled"; pause; return 1; }
+  ui_password PASSWORD "Password" 1 "input hidden" || { warn "Cancelled"; return 1; }
 
   # 2.10.2: 2FA support — FIFO relay keeps stdin open: password first, then
   # live keystrokes (OTP) relayed until the binary exits. Writer reads
   # /dev/tty explicitly (background jobs get stdin=/dev/null).
   # Output is NOT piped through ui_pipe: its OTP prompt has no newline and
   # would stay invisible in a line-buffered filter.
-  ui_section "CVT output" "log: $output_file"
-  local fifo="$OUT_DIR/.cvt_in.$$"
-  rm -f "$fifo"; mkfifo -m 600 "$fifo"; CLEANUP_FILES+=("$fifo")
+  ui_section "CVT output" "log: $OUT_DIR/$log"
+  local fifo="$w/.cvt_in"
+  mkfifo -m 600 "$fifo" || { error "Cannot create the password pipe"; return 1; }
   { printf '%s\n' "$PASSWORD"; exec cat; } < /dev/tty > "$fifo" &
-  local writer_pid=$!
-  timeout 300 "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe" -u="$LOGIN" -h="$PORTAL_HOST" < "$fifo" 2>&1 | tee "$output_file"
+  BG_PID=$!
+  ( _private_exec "$w" timeout 300 "$exe" -u="$LOGIN" -h="$PORTAL_HOST" ) < "$fifo" 2>&1 | tee "$output_file"
   local rc=${PIPESTATUS[0]}
-  kill "$writer_pid" 2>/dev/null
+  kill "$BG_PID" 2>/dev/null; BG_PID=''
   rm -f "$fifo"
+  I_SECRET=$PASSWORD
   unset PASSWORD
+  _redact < "$output_file" > "$w/.out" && _publish "$w/.out" "$log"
+  I_SECRET=''
 
   # 2.10.3: CVT exits non-zero (6) when 2FA is enabled and the machine has no
   # cloud auth certificate yet (KB 47678) — port checks still passed.
@@ -2528,8 +2545,7 @@ run_cvt_tool() {
   else
     error "${BOLD}CVT FAILED${RESET} (exit $rc) — see the output above"
   fi
-  ui_line "${DIM}log: $output_file${RESET}"
-  pause
+  ui_line "${DIM}log: $OUT_DIR/$log${RESET}"
   return "$rc"
 }
 
@@ -2540,11 +2556,11 @@ run_acropsh() {
   local acropsh_url='https://acronis.sharepoint.com/:u:/s/SupportShareExternal/SAT/EZdG6C6SzMZFiSbypQmTi6kB48MuOQxqfG8JoIvxw4dhnQ?e=zyelOA'
   local share_ua='Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0'
   local cookiejar; cookiejar=$(mktemp); CLEANUP_FILES+=("$cookiejar")
-  local zip_file="$OUT_DIR/acropsh_$(date +%s).zip"
-  local extract_dir="$OUT_DIR/acropsh_x_$(date +%s)"
-  local downloaded=1 code copy=''   # copy: checked private copy of a manual zip
+  local zip_file extract_dir w code   # w: private folder, its scripts run as root
 
   command -v python3 >/dev/null 2>&1 || { error "python3 not found — acropsh needs Python 3"; pause; return 1; }
+  if ! _room 0 100 || ! _private_dir w; then error "acropsh not started: $TRUST_WHY"; pause; return 1; fi
+  zip_file="$w/acropsh.zip"
 
   # 2.3.0: two-step download — visit page for cookie, then fetch with it
   run_bg "Downloading acropsh" bash -c '
@@ -2555,8 +2571,7 @@ run_acropsh() {
   rm -f "$cookiejar"
 
   if [[ $code -ne 0 ]]; then
-    rm -f "$zip_file"
-    downloaded=0
+    _drop_private "$w"
     zip_file="$OUT_DIR/acropsh.zip"
     error "Download failed (SharePoint link requires auth / expired)"
     if [[ ! -e $zip_file && ! -L $zip_file ]]; then
@@ -2565,9 +2580,8 @@ run_acropsh() {
       pause; return 1
     fi
     # A manual zip is checked like a local installer and always needs a Yes.
-    # Its scripts run as root, so it is unpacked in a root-only folder.
     info "Found a manually saved $zip_file"
-    _trusted_copy "$zip_file" always copy; code=$?
+    _trusted_copy "$zip_file" always zip_file; code=$?
     if (( code == 2 )); then
       info "acropsh cancelled — nothing was run"; audit "acropsh: manual zip not confirmed"
       pause; return 1
@@ -2578,27 +2592,23 @@ run_acropsh() {
       audit "acropsh: refused $zip_file (${TRUST_WHY:-not checked})"
       pause; return 1
     fi
-    zip_file=$copy
-    extract_dir="${copy%/*}/x"
+    w=${zip_file%/*}
   fi
+  extract_dir="$w/x"
 
-  check_and_install_unzip || { [[ -n $copy ]] && _drop_private "${copy%/*}"; pause; return 1; }
+  check_and_install_unzip || { _drop_private "$w"; pause; return 1; }
   # 3.0.0: validate with unzip itself (`file` is missing on minimal images)
   if ! unzip -tq "$zip_file" >/dev/null 2>&1; then
     error "$(basename "$zip_file") is not a valid ZIP"
-    (( downloaded )) && rm -f "$zip_file"
-    [[ -n $copy ]] && _drop_private "${copy%/*}"
+    _drop_private "$w"
     pause
     return 1
   fi
 
-  rm -rf "$extract_dir"
-  mkdir -p "$extract_dir"
+  mkdir "$extract_dir"
   if ! unzip -q "$zip_file" -d "$extract_dir" 2>/dev/null; then
     error "Failed to extract ZIP"
-    (( downloaded )) && rm -f "$zip_file"
-    rm -rf "$extract_dir"
-    [[ -n $copy ]] && _drop_private "${copy%/*}"
+    _drop_private "$w"
     pause
     return 1
   fi
@@ -2611,39 +2621,28 @@ run_acropsh() {
     else
       error "Unexpected folder structure. Extract contents:"
       find "$extract_dir" -type f | head -10 | ui_pipe
-      rm -rf "$extract_dir"
-      [[ -n $copy ]] && _drop_private "${copy%/*}"
+      _drop_private "$w"
       pause
       return 1
     fi
   fi
 
   ui_section "acropsh output" "$target_dir"
-  # 2.5.3: TMPDIR=OUT_DIR so the HTML report is born inside ~/acronis-installer.
-  # 3.0.0: scoped to the python process + subshell cd (was a global export
-  # that redirected every later mktemp of the session)
-  local rc=1 started
-  started=$(date +%s)
-  if [[ -f "$target_dir/main.py" ]]; then
-    ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 main.py ); rc=$?
-  elif [[ -f "$target_dir/linuxAgentChecks.py" ]]; then
-    ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 linuxAgentChecks.py ); rc=$?
-  else
-    error "No main.py or linuxAgentChecks.py found"
+  # The report is written to TMPDIR = the private tmp, so it is always one of
+  # this run. The user gets a copy, 644 and theirs.
+  local rc=1 py=''
+  if [[ -f "$target_dir/main.py" ]]; then py=main.py
+  elif [[ -f "$target_dir/linuxAgentChecks.py" ]]; then py=linuxAgentChecks.py
+  else error "No main.py or linuxAgentChecks.py found"
+  fi
+  if [[ -n $py ]]; then
+    ( _private_exec "$w" bash -c 'cd -- "$1" && exec python3 "$2"' _ "$target_dir" "$py" ); rc=$?
   fi
 
-  # 2.3.1: report is created 600 root-owned (mkstemp) — make it readable
-  # 3.1.2: only a report created by THIS run counts (ls -t used to pick up
-  # an older report and present it as the result of this run)
-  local report="" moved="" f
-  for f in $(ls -t "$OUT_DIR"/*-service_summary.html 2>/dev/null); do
-    (( $(stat -c%Y "$f" 2>/dev/null || echo 0) >= started - 1 )) && { report=$f; break; }
-  done
-  if [[ -n $report ]]; then
-    local ru=${SUDO_USER:-${USER:-root}}
-    moved="$report"
-    chmod 644 "$moved"
-    getent passwd "$ru" >/dev/null 2>&1 && chown "$ru:" "$moved" 2>/dev/null
+  local report="" moved=""
+  report=$(find "$w/tmp" -maxdepth 1 -type f -name '*-service_summary.html' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)
+  if [[ -n $report ]] && _publish "$report" "${report##*/}"; then
+    moved="$OUT_DIR/${report##*/}"
     audit "acropsh report: $moved"
   fi
 
@@ -2657,11 +2656,8 @@ run_acropsh() {
     error "${BOLD}acropsh FAILED${RESET} (exit $rc)${moved:+ — partial report: $moved}"
   fi
 
-  # 3.0.0: keep a manually provided acropsh.zip — it used to be deleted
-  # after every run, forcing a new browser download each time
-  (( downloaded )) && rm -f "$zip_file"
-  rm -rf "$extract_dir"
-  [[ -n $copy ]] && _drop_private "${copy%/*}"
+  # a manually provided acropsh.zip is kept, only its private copy goes
+  _drop_private "$w"
   pause
   return "$rc"
 }

@@ -136,13 +136,12 @@ Active/inactive status for `aakore`, `acronis_mms`, `acronis_schedule`, `acronis
 Agent version, registered agents with versions, feature directories under `/usr/lib/Acronis`, and snapapi kernel module state.
 
 ### acropsh health check `(a)`
-Downloads and runs the official Acronis Linux agent health check (`main.py` / `linuxAgentChecks.py`). The HTML report lands in
-`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, download the zip in a browser, copy it with
-`sudo cp <zip> ~/acronis-installer/acropsh.zip` (remove an old `acropsh.zip` first) and rerun. It is checked like a local installer (see *Which local files are accepted*), and you are always asked before it runs (default No). `/tmp/acropsh.zip` is no longer used. The manual zip is kept for later runs. Needs `python3`.
+Downloads and runs the official Acronis Linux agent health check (`main.py` / `linuxAgentChecks.py`). The download is unpacked and run **inside a private `/var/lib/acronis-installer.*` folder** (root-owned, `0700`), never from the user workspace, so its scripts cannot be swapped before root runs them. The HTML report is then copied to `~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, download the zip in a browser, copy it with
+`sudo cp <zip> ~/acronis-installer/acropsh.zip` (remove an old `acropsh.zip` first) and rerun. It is checked like a local installer (see *Which local files are accepted*), always needs a Yes (default No), and its verified copy runs in the same private folder. `/tmp/acropsh.zip` is no longer used. The manual zip is kept for later runs. Needs `python3`.
 
 ### CVT port checker `(c)`
-Downloads and runs the **MSP Port Checker** to verify every required port to `cloudbackup.datacomm.co.id`.
-You enter your portal login; the password is **masked**. 2FA OTP prompts are relayed to the tool.
+Downloads and runs the **MSP Port Checker** to verify every required port to `cloudbackup.datacomm.co.id`. The download, the program, the password pipe and the raw output all stay **inside a private `/var/lib/acronis-installer.*` folder** (root-owned, `0700`); the program is never run from the user workspace.
+You enter your portal login; the password is **masked** and relayed through the private pipe. 2FA OTP prompts are relayed to the tool. The result log is copied to `~/acronis-installer/` with any password or token redacted.
 
 > 📄 Result log: `~/acronis-installer/cvt_<HOSTNAME>_<DATE>.log`
 
@@ -316,7 +315,13 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run, and shreds a leftover token options-file inside a dead session's private folder.
 * **acropsh**: `/tmp/acropsh.zip` is no longer used. `~/acronis-installer/acropsh.zip` gets the same check and always needs a Yes (default No).
 * **Transfer outputs**: packs only files from `~/acronis-installer/`; old acropsh reports in `/tmp` are no longer collected. File names with spaces, quotes or a leading `-` are kept and can never act as `tar` options. If packing fails, nothing is sent.
+* **acropsh / CVT (P1)**: both now download, unpack and run entirely inside a private `/var/lib/acronis-installer.*` folder (root, `0700`), never from `~/acronis-installer/`, so their code cannot be swapped before root runs it. The CVT download is validated and the password pipe moved into that folder; the acropsh report and CVT log are copied back with any token/password redacted. The manually saved `acropsh.zip` is still accepted (checked, Yes required) and kept.
 * Without a terminal, only `y` or `yes` now counts as Yes.
+
+**Known, not yet fixed (tracked separately):**
+
+* **W1** — when copying its *own* logs (`audit.log`, install logs) into `~/acronis-installer/`, root still follows a symlink the invoking user may have planted there, so it can be made to append to a file outside the workspace. The new `_publish` path (vendor log, reports, installer text) is not affected. Fix planned.
+* **W2** — under plain `su` the invoking user's `PATH` is kept, so commands the script runs before it sets its own `PATH` resolve against user-writable directories. The installer/acropsh/CVT execution itself now uses a fixed `PATH`; a script-wide fix is planned.
 
 </details>
 
