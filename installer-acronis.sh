@@ -1595,16 +1595,17 @@ install_prepare() {
 VLOG=/var/log/trueimage-setup.log VLOG_POS=0
 _vlog_mark() { VLOG_POS=$(stat -c%s "$VLOG" 2>/dev/null) || VLOG_POS=0; }
 _save_run_files() {
-  local w=${I_RUN%/*} f n s; s=$(hostname)-$(date +%F-%H%M%S)-$$
+  local w=${I_RUN%/*} f n s c=0; s=$(hostname)-$(date +%F-%H%M%S)-$$
   n=$(stat -c%s "$VLOG" 2>/dev/null) || n=0
   (( n < VLOG_POS )) && VLOG_POS=0   # rotated
   if (( n > VLOG_POS )); then
     tail -c "+$((VLOG_POS + 1))" "$VLOG" | tail -c 10485760 | _redact > "$w/.out" && _publish "$w/.out" "trueimage-setup-$s.log"
   fi
   while IFS= read -r -d '' f; do
+    (( c++ < 20 )) || break   # not head -z: CentOS 7 does not have it
     n=${f##*/}; _redact < "$f" > "$w/.out" && _publish "$w/.out" "installer-tmp-$s-${n//[^A-Za-z0-9._-]/_}"
   done < <(find "$w/tmp" -xdev -type f -size -20480k \( -name '*.log' -o -name '*.txt' -o -name '*.xml' \) \
-             ! -iname '*token*' ! -iname '*optfile*' ! -iname '*passw*' ! -iname '*credential*' -print0 2>/dev/null | head -z -n 20)
+             ! -iname '*token*' ! -iname '*optfile*' ! -iname '*passw*' ! -iname '*credential*' -print0 2>/dev/null)
   rm -f -- "$w/.out"
 }
 
