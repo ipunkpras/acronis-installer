@@ -95,11 +95,15 @@ Every option is reached with the arrow keys + Enter, or directly with its shortc
 
 **Folder links:** the last folder of a path may not be a symlink. A symlink that belongs to root is accepted higher up in the path and when written as `folder/.`. If you start the tool inside such a folder, `ACRONIS_BIN=./file` is accepted, and so is a bare file name in `manual` mode; a bare name in `cli` mode and the menu search are refused. The real folder and file behind it are always checked.
 
-Root runs a verified private copy in `/var/lib/acronis-installer.<PID>.*/`, so the file cannot be swapped after the check. The copy is removed when the installer ends. This needs free space for the copy plus 100 MB. These checks do not cover installers downloaded by the tool itself, and they do not prove that Acronis made the file.
+Root runs everything from a private folder `/var/lib/acronis-installer.<PID>.*/` (root-owned, `0700`), so nothing it executes can be swapped after the check. This covers the whole chain, not only the `.bin`: the Acronis wrapper extracts the real installer and its libraries into `HOME`, and unpacks its packages into the temp dir, all of which are pointed inside the private folder (`HOME`, `TMPDIR` and `--tmp-dir`), checked again right before the program starts. **A downloaded installer is written straight into this private folder too** and run from there; `~/acronis-installer/` only receives a non-executable copy for reuse. This still does not prove that Acronis made the file (that check is future work).
+
+Because the whole installer chain is staged under `/var/lib`, an install needs roughly **2 × the installer size + 200 MB** free there (about 2.6 GB for the current agent). The tool checks this before it downloads anything and, on **Reinstall**, again before the old agent is removed, and stops with a clear message if the space is short. Concurrent sessions each get their own private folder and never share a path. `/var/lib` must not be mounted `noexec`.
 
 A local file whose name does not match this machine's architecture triggers a warning and a "Use it anyway?" question.
 
-> 📄 Install log + downloaded installer: `~/acronis-installer/` (per user)
+After a run, for troubleshooting, the tool copies the vendor log (`/var/log/trueimage-setup.log`) and any small `.log`/`.txt`/`.xml` files the installer left in the temp dir back into `~/acronis-installer/` as non-executable files owned by the invoking user. These copies are scanned and any registration token or password is replaced with `[removed]`; the token options-file itself is never copied.
+
+> 📄 Install log + downloaded installer copy + vendor log: `~/acronis-installer/` (per user)
 > ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C.
 
 ### Uninstall agent `(u)`
@@ -308,7 +312,8 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 <details><summary><b>Unreleased</b> — SECURITY: untrusted files are no longer run or packed as root</summary>
 
 * **Installer**: `/tmp` is no longer searched. A local installer or `ACRONIS_BIN` must pass an ownership and permission check and runs from a verified private copy in `/var/lib/acronis-installer.*`. A file that belongs to the user who ran `sudo` or plain `su` needs a Yes (default No). In `cli` mode `ACRONIS_BIN` must belong to root.
-* **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run.
+* **Installer, whole chain in the trusted folder (P1)**: the Acronis wrapper extracts the real installer to `HOME`, which then loads its libraries from `HOME` and unpacks packages into the temp dir — all of which the invoking user can write to. A single launcher now runs every installer call (component list, manual wizard, unattended, direct `ACRONIS_BIN`) with `HOME`, `TMPDIR` and `--tmp-dir` inside the private `/var/lib` folder and a fixed system `PATH`, re-checking that the folder is root-owned `0700` right before each start. **Downloads are written straight into that folder** and run from there; `~/acronis-installer/` only gets a non-executable copy. Needs ≈ 2 × the installer size + 200 MB free in `/var/lib`, checked before the download and, on Reinstall, before the old agent is removed. The vendor log and small installer text files are copied back to `~/acronis-installer/` with any token/password redacted; the token options-file is never copied. A new workspace is created owned by the invoking user; an existing one is left untouched.
+* **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run, and shreds a leftover token options-file inside a dead session's private folder.
 * **acropsh**: `/tmp/acropsh.zip` is no longer used. `~/acronis-installer/acropsh.zip` gets the same check and always needs a Yes (default No).
 * **Transfer outputs**: packs only files from `~/acronis-installer/`; old acropsh reports in `/tmp` are no longer collected. File names with spaces, quotes or a leading `-` are kept and can never act as `tar` options. If packing fails, nothing is sent.
 * Without a terminal, only `y` or `yes` now counts as Yes.

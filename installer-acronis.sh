@@ -592,10 +592,11 @@ pause() {
 
 # 3.0.0: files that must never outlive the script (token options-file,
 # askpass helper, staging dirs) — removed on ANY exit, Ctrl-C included
-CLEANUP_FILES=()
+CLEANUP_FILES=() BG_PID=''   # BG_PID: background helper that must not outlive us
 on_exit() {
   local f
   ui_cursor_show
+  [[ -n $BG_PID ]] && kill "$BG_PID" 2>/dev/null && wait "$BG_PID" 2>/dev/null
   for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
     [[ -e $f ]] || continue
     if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
@@ -681,8 +682,10 @@ _trust_open() {   # file [allow_sticky]
 }
 _trusted_file() { _trust_open "$@" || return 1; exec 9<&-; }
 
-# Work folder for the copies, in /var/lib because that whole path belongs to
-# root (the output dir can be renamed, /tmp may be mounted noexec). The name
+# Work folder for everything root executes, in /var/lib because that whole path
+# belongs to root (the output dir can be renamed, /tmp may be mounted noexec):
+#   <name>.bin  .token-optfile  home/ = HOME  tmp/ = TMPDIR and --tmp-dir
+# The output dir only gets copies (_publish) and nothing is run there. The name
 # holds the PID of this session, so that Clean artifacts in another session
 # leaves it alone. (Keeping a descriptor open instead would leak it into the
 # installer and the services it starts.)
@@ -711,6 +714,93 @@ _drop_private() {   # dir [pid of the installer]
   else
     rm -rf -- "$d"
   fi
+}
+
+# Room in /var/lib for <factor> times this many bytes plus some MB?
+_room() {   # bytes MB [factor]
+  local n f
+  n=$(( $1 * ${3:-2} / 1024 + $2 * 1024 ))
+  f=$(df -Pk /var/lib 2>/dev/null | awk 'NR==2 {print $4}')
+  [[ $f =~ ^[0-9]+$ ]] && (( f >= n )) && return 0
+  _no "not enough free space in /var/lib: $(( n / 1024 )) MB needed, $(( ${f:-0} / 1024 )) MB free"
+}
+
+# The only way a program from a private folder is started. The Acronis wrapper
+# unpacks the real installer to $HOME, that one loads its libraries from $HOME
+# and unpacks its packages to --tmp-dir, all by path. So all of these point into
+# the private folder, which is checked again right before the start: safe
+# because only root can write there or in any folder above it, not because of
+# the variables. Never returns: replaces the (sub)shell, so $! is the program.
+_private_exec() {   # private-dir program [args]
+  local w=$1 d; shift
+  for d in "$w" "$w/home" "$w/tmp"; do
+    [[ $d == "$w" || -e $d ]] || mkdir -m 700 -- "$d"
+    if [[ $w != /var/lib/acronis-installer.* || -L $d || ! -d $d || $(stat -c '%u %a' -- "$d" 2>/dev/null) != '0 700' ]]; then
+      error "Not started: private folder $d is gone or has changed"; exit 126
+    fi
+  done
+  cd -- "$w" || exit 126
+  exec env HOME="$w/home" TMPDIR="$w/tmp" \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
+}
+_vendor_exec() { _private_exec "${I_RUN%/*}" "$I_RUN" "$@"; }
+
+# Copies a file into the output folder. The user controls that folder, so a
+# planted link, FIFO or hard link must never be followed or written to: the
+# copy is made under a new name and then renamed over the target. If the user
+# can write there, it is done with their rights, otherwise by root for them.
+# "root" = the copy stays root's (installers, see _trusted_copy).
+_publish() {   # source name [dir] [root]
+  local src=$1 name=$2 dir=${3:-$OUT_DIR} own=${4:-user} u=${SUDO_USER:-${USER:-root}}
+  (
+    cd -P -- "$dir" || exit 1
+    # still the real folder, of root or the user? "." cannot be swapped anymore
+    [[ $PWD == "$(readlink -f -- "$(dirname -- "$dir")")/$(basename -- "$dir")" ]] || exit 1
+    read -r o m < <(stat -c '%u %a' .)
+    [[ $o == 0 || $o == "$(_trust_uid)" ]] || exit 1
+    umask 022
+    if [[ $own == user && $(_trust_uid) != 0 ]] && runuser -u "$u" -- test -w .; then
+      exec runuser -u "$u" -- sh -c 'umask 022; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
+        cat > "$t" && chmod 644 "$t" && mv -fT -- "$t" "$1" && exit 0; rm -f -- "$t"; exit 1' _ "./$name" < "$src"
+    fi
+    # root may only chown where nobody else can touch the entries
+    [[ $own == root ]] || (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
+    t=$(mktemp -u ./.acronis-part.XXXXXX)
+    cp --remove-destination --no-preserve=mode,ownership -T -- "$src" "$t" \
+      && { [[ $own == root || $(_trust_uid) == 0 ]] || chown -h -- "$(_trust_uid):$(id -g -- "$u")" "$t"; } \
+      && mv -fT -- "$t" "./$name" && exit 0
+    rm -f -- "$t"; exit 1
+  ) </dev/null >/dev/null 2>&1 && return 0
+  warn "Could not copy $name to $dir"
+  return 1
+}
+
+# stdin -> stdout without tokens and passwords: the value in I_SECRET, whatever
+# follows a token / password option, and anything shaped like a registration
+# token. Bash only: as an argument of sed the token would show up in ps.
+I_SECRET=''
+_redact() {
+  local LC_ALL=C l o x
+  local r1='(--[a-z-]*(token|password)[[:space:]]+|([Tt]oken|[Pp]assword)["[:space:]]*[=:]["[:space:]]*)[^[:space:]"]+'
+  local r2='(^|[^-0-9A-Za-z])([0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4})($|[^-0-9A-Za-z])'
+  while IFS= read -r l || [[ -n $l ]]; do
+    [[ -n $I_SECRET ]] && l=${l//"$I_SECRET"/[removed]}
+    if [[ $l == *[Tt]oken* || $l == *[Pp]assword* ]]; then
+      o=''
+      while [[ $l =~ $r1 ]]; do
+        x=${BASH_REMATCH[0]}; o+=${l%%"$x"*}${BASH_REMATCH[1]}'[removed]'; l=${l#*"$x"}
+      done
+      l=$o$l
+    fi
+    if [[ $l == *[0-9A-Za-z]-????-* ]]; then
+      o=''
+      while [[ $l =~ $r2 ]]; do
+        x=${BASH_REMATCH[2]}; o+=${l%%"$x"*}'[removed]'; l=${l#*"$x"}
+      done
+      l=$o$l
+    fi
+    printf '%s\n' "$l"
+  done
 }
 
 # Forget keys typed before a question, until none came for 0.2 s. That covers
@@ -742,18 +832,14 @@ _copy_intact() {
 #   always  needs a Yes whoever owns it
 # Returns 1 = refused (TRUST_WHY), 2 = the user did not say Yes.
 _trusted_copy() {   # file root|ask|always OUTVAR [allow_sticky]
-  local _src=$1 _who=$2 _var=$3 _dir _dst _sha _chk _u _m _s _free _need _ok=n
+  local _src=$1 _who=$2 _var=$3 _dir _dst _sha _chk _u _m _s _ok=n
   _trust_open "$_src" "${4:-0}" || return 1
   if [[ $TRUST_UID != 0 && $_who == root ]]; then
     exec 9<&-; _no "it belongs to $(_user_name "$TRUST_UID"), cli mode only runs files owned by root"; return 1
   fi
   [[ -n $TRUST_WARN ]] && warn "$TRUST_WARN"
-  _need=$(( TRUST_SIZE / 1024 + 102400 ))   # KB: file + 100 MB margin
-  _free=$(df -Pk /var/lib 2>/dev/null | awk 'NR==2 {print $4}')
-  if [[ ! $_free =~ ^[0-9]+$ ]] || (( _free < _need )); then
-    exec 9<&-
-    _no "not enough free space in /var/lib: $(( _need / 1024 )) MB needed, $(( ${_free:-0} / 1024 )) MB free"; return 1
-  fi
+  # the copy + what is unpacked from it
+  _room "$TRUST_SIZE" "$([[ $_who == always ]] && echo 100 || echo 256)" || { exec 9<&-; return 1; }
   ui_line "${DIM}calculating SHA-256 ...${RESET}"
   _sha=$(sha256sum < /proc/self/fd/9); _sha=${_sha%% *}
   [[ ${#_sha} == 64 ]] || { exec 9<&-; _no "its checksum cannot be calculated"; return 1; }
@@ -810,13 +896,17 @@ step() {
 # 2.5.1: per-user output directory — all tool outputs land in the
 # real (sudo-invoking) user's ~/acronis-installer so they are visible
 # over SFTP without root. Falls back to /root when no SUDO_USER.
+# A new folder belongs to that user. An existing one is left as it is.
 out_dir() {
   local ru=${SUDO_USER:-${USER:-root}}   # 3.0.0: USER may be unset (set -u)
   local rh; rh=$(getent passwd "$ru" | cut -d: -f6)
   [[ -z $rh || $rh == /nonexistent ]] && rh=/root
   OUT_DIR="$rh/acronis-installer"
-  mkdir -p "$OUT_DIR"
-  chmod 755 "$OUT_DIR" 2>/dev/null || true
+  if [[ ! -e $OUT_DIR && ! -L $OUT_DIR ]]; then
+    # made with the user's rights: a chown by root could hit something else
+    { [[ $(_trust_uid) != 0 ]] && runuser -u "$ru" -- mkdir -m 755 -- "$OUT_DIR" </dev/null >/dev/null 2>&1; } \
+      || { mkdir -p "$OUT_DIR"; chmod 755 "$OUT_DIR" 2>/dev/null; }
+  fi
   echo "$OUT_DIR"
 }
 OUT_DIR=$(out_dir)
@@ -968,17 +1058,21 @@ _ui_progress() {   # pct [width]
   printf -v a '%*s' "$f" ''; printf -v b '%*s' "$(( w - f ))" ''
   printf '%s%s%s%s%s' "$CYAN" "${a// /$S_FULL}" "$GRAY" "${b// /$S_EMPTY}" "$RESET"
 }
+_remote_size() {   # url -> bytes, 0 = unknown
+  curl -sIL --max-time 20 "$1" 2>/dev/null \
+    | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r'
+}
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
 # 3.0.0: Vite-style progress line  ◒  label  ████████░░░░  45%  120M / 260M  12s
 download() {
   local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0
-  expected=$(curl -sIL --max-time 20 "$url" 2>/dev/null \
-             | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r')
+  expected=$(_remote_size "$url")
   if command -v curl >/dev/null 2>&1; then
     curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
   else
     wget -q -O "$dest.tmp" "$url" & pid=$!
   fi
+  BG_PID=$pid
   t0=$SECONDS
   ui_bar
   ui_cursor_hide
@@ -996,7 +1090,7 @@ download() {
     fi
     sleep 0.25
   done
-  wait "$pid"; rc=$?
+  wait "$pid"; rc=$?; BG_PID=''
   (( UI_TTY )) && printf '\r\033[K'
   ui_cursor_show
   got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
@@ -1023,8 +1117,8 @@ I_LOG='' I_BIN='' I_RUN='' I_PID='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' 
 REINSTALL=0
 UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 
-# I_BIN = the installer file the user sees. I_RUN = what is executed: the
-# private copy of a local file, or the download itself.
+# I_BIN = the installer file the user sees, never executed. I_RUN = what is
+# executed: the copy or the download in the private folder.
 drop_run_copy() { [[ -n $I_RUN && $I_RUN != "$I_BIN" ]] && _drop_private "${I_RUN%/*}" "$I_PID"; I_RUN=''; return 0; }
 
 log_msg() { [[ -n $I_LOG ]] && echo -e "[$(date '+%F %T')] $*" >> "$I_LOG"; return 0; }
@@ -1263,12 +1357,26 @@ install_prepare() {
     [[ $DL != https://${PORTAL_HOST}* ]] && \
       info "Make sure the token was issued by THIS portal's console — tokens do not transfer between portals."
 
-    # download (validated)
-    I_BIN=$I_TMP/$match
-    log_msg "Downloading $BASE_URL/$match -> $I_BIN"
-    if download "$BASE_URL/$match" "$I_BIN" "Downloading $match"; then
-      log_msg "Download completed ($(stat -c%s "$I_BIN") bytes)"
-      I_RUN=$I_BIN
+    # download (validated) straight into a private folder: that file is what
+    # gets executed. The output folder only gets a copy, for reuse.
+    local pd size name=${match##*/}
+    size=$(_remote_size "$BASE_URL/$match")
+    [[ $size =~ ^[1-9][0-9]*$ ]] || size=1300000000   # unknown: like the current agent
+    if ! _room "$size" 256 || ! _private_dir pd; then
+      error "Download not started: $TRUST_WHY"; log_msg "ERROR: download not started: $TRUST_WHY"; return 1
+    fi
+    I_RUN=$pd/$name
+    : > "$I_RUN"; chmod 700 "$I_RUN"
+    [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
+    log_msg "Downloading $BASE_URL/$match -> $I_RUN"
+    if download "$BASE_URL/$match" "$I_RUN" "Downloading $name"; then
+      chmod 700 "$I_RUN"
+      COPY_SIZE=$(stat -c%s "$I_RUN")
+      ui_line "${DIM}calculating SHA-256 ...${RESET}"
+      COPY_SHA=$(sha256sum < "$I_RUN"); COPY_SHA=${COPY_SHA%% *}
+      log_msg "Download completed ($COPY_SIZE bytes, SHA-256 $COPY_SHA)"
+      I_BIN=$I_TMP/$name
+      _publish "$I_RUN" "$name" "$I_TMP" root || log_msg "No copy of the installer in $I_TMP"
     else
       error "Download failed (network / 404 / size mismatch)"
       log_msg "Download failed"
@@ -1299,7 +1407,7 @@ install_prepare() {
   if [[ $MODE == manual ]]; then
     ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
   else
-    mapfile -t comps < <("$I_RUN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+    mapfile -t comps < <(_vendor_exec --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
   fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
@@ -1335,6 +1443,24 @@ install_prepare() {
   return 0
 }
 
+# After a run, for troubleshooting: what the vendor log got during this run
+# (last 10 MB) and small text files left in the private tmp. Copies without tokens, as data.
+VLOG=/var/log/trueimage-setup.log VLOG_POS=0
+_vlog_mark() { VLOG_POS=$(stat -c%s "$VLOG" 2>/dev/null) || VLOG_POS=0; }
+_save_run_files() {
+  local w=${I_RUN%/*} f n s; s=$(hostname)-$(date +%F-%H%M%S)-$$
+  n=$(stat -c%s "$VLOG" 2>/dev/null) || n=0
+  (( n < VLOG_POS )) && VLOG_POS=0   # rotated
+  if (( n > VLOG_POS )); then
+    tail -c "+$((VLOG_POS + 1))" "$VLOG" | tail -c 10485760 | _redact > "$w/.out" && _publish "$w/.out" "trueimage-setup-$s.log"
+  fi
+  while IFS= read -r -d '' f; do
+    n=${f##*/}; _redact < "$f" > "$w/.out" && _publish "$w/.out" "installer-tmp-$s-${n//[^A-Za-z0-9._-]/_}"
+  done < <(find "$w/tmp" -xdev -type f -size -20480k \( -name '*.log' -o -name '*.txt' -o -name '*.xml' \) \
+             ! -iname '*token*' ! -iname '*optfile*' ! -iname '*passw*' ! -iname '*credential*' -print0 2>/dev/null | head -z -n 20)
+  rm -f -- "$w/.out"
+}
+
 install_run() {
   step "Install"
   export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
@@ -1345,7 +1471,7 @@ install_run() {
   # P1 (v2.6.0): token in a mode-600 options-file, never on the command line
   # (invisible in `ps`). Shredded after; registered for the EXIT trap so a
   # Ctrl-C mid-install does not leave it on disk. umask restored at once.
-  local OPTFILE="$I_TMP/.token-optfile" old_umask
+  local OPTFILE="${I_RUN%/*}/.token-optfile" old_umask
   if [[ -n $I_TOKEN || -n $I_RAIN ]]; then
     old_umask=$(umask)
     umask 077
@@ -1357,24 +1483,25 @@ install_run() {
     CLEANUP_FILES+=("$OPTFILE")
     args+=(--options-file="$OPTFILE")
   fi
+  I_SECRET=$I_TOKEN   # to keep it out of the logs
   I_TOKEN=''
 
-  # P3 (v2.6.0): installer temp files stay in our dir, not /var/tmp
-  local BIN_TMP="$I_TMP/installer-tmp"
-  mkdir -p "$BIN_TMP"
-  args+=(--tmp-dir="$BIN_TMP")
+  # P3 (v2.6.0): installer temp files stay in our dir, not /var/tmp. The
+  # packages in it are installed as root, so it is in the private folder.
+  args+=(--tmp-dir="${I_RUN%/*}/tmp")
   [[ -n $I_COMP_ARG ]] && args+=("$I_COMP_ARG")
   [[ -n $I_DBG_ARG ]]  && args+=("$I_DBG_ARG")
 
   local rc
+  _vlog_mark
   if [[ $MODE == manual ]]; then
     # 2.9.2: the installer's TUI wizard needs a REAL terminal (no pipe)
     info "Starting the Acronis setup wizard ..."
-    "$I_RUN" "${args[@]}"
+    ( _vendor_exec "${args[@]}" )
     rc=$?
   else
     info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    "$I_RUN" "${args[@]}" > >(tee -a "$I_LOG" | ui_pipe) 2>&1 &
+    _vendor_exec "${args[@]}" > >(_redact | tee -a "$I_LOG" | ui_pipe) 2>&1 &
     I_PID=$!
     local pid=$I_PID t0=$SECONDS last=$SECONDS el
     # poll every 1s, heartbeat line every 30s
@@ -1390,11 +1517,12 @@ install_run() {
     sleep 0.3   # let the output pipe drain before the verdict
   fi
   I_PID=''
-  drop_run_copy
-
   if [[ -f $OPTFILE ]]; then
     if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
   fi
+  _save_run_files
+  I_SECRET=''
+  drop_run_copy
 
   # 3.1.2: verification block + ONE final verdict as the last line
   local what=Install mms_up=0 ver
@@ -1405,7 +1533,6 @@ install_run() {
     ui_line "${RED}${S_CROSS}${RESET} installer exit code $rc"
     error "${BOLD}$what FAILED${RESET} (installer exit $rc) — see the output above"
     ui_line "${DIM}full log: $I_LOG${RESET}"
-    rm -rf "$BIN_TMP"
     return "$rc"
   fi
   log_msg "Installation completed successfully"
@@ -1426,18 +1553,21 @@ install_run() {
     ui_line "${YELLOW}${S_OFF}${RESET} agent version not readable"
   fi
 
-  # cleanup: delete only THIS installer + its tmp dir, never the folder
+  # cleanup: delete only THIS installer, never the folder
   # (it holds the install log + audit.log). cli: a downloaded .bin is
   # deleted unless ACRONIS_KEEP_BIN=1; a local ACRONIS_BIN is always kept.
   step "Cleanup"
   local del=n
-  if [[ $MODE == cli ]]; then
+  if [[ ! -e $I_BIN ]]; then
+    :   # the copy of a download could not be made
+  elif [[ $MODE == cli ]]; then
     (( I_FROM_LOCAL )) || [[ ${ACRONIS_KEEP_BIN:-0} == 1 ]] || del=y
   else
     ui_confirm del "Delete the installer file $(basename "$I_BIN")?" n
   fi
-  rm -rf "$BIN_TMP"
-  if [[ $del == y ]]; then
+  if [[ ! -e $I_BIN ]]; then
+    ui_line "${DIM}no installer file to clean up${RESET}"
+  elif [[ $del == y ]]; then
     rm -f "$I_BIN"
     ui_line "${GREEN}${S_CHECK}${RESET} installer deleted"
     log_msg "Installer deleted"
@@ -1582,6 +1712,15 @@ reinstall_agent() {
     error "The private copy of the installer is gone or has changed"
     warn "Reinstall stopped — the current agent was not touched. Run it again."
     audit "reinstall: aborted before uninstall (private copy gone or changed)"
+    pause
+    return 1
+  fi
+
+  if ! _room "$COPY_SIZE" 256 1; then
+    REINSTALL=0; I_TOKEN=''; drop_run_copy
+    error "Reinstall stopped: $TRUST_WHY"
+    warn "The current agent was not touched."
+    audit "reinstall: aborted before uninstall ($TRUST_WHY)"
     pause
     return 1
   fi
@@ -2841,7 +2980,7 @@ cleanup() {
   # options-file from an interrupted install and acropsh_x_* folders behind.
   local -a junk=() bins=() toks=() all=()
   local f sz total=0 bin_total=0 ans del_bins=0 freed=0 tok_done=0
-  local pat='-name cvt_*.log -o -name acropsh_*.log -o -name acropsh_*.zip -o -name acropsh.zip -o -name backup_traffic_*.log -o -name Linux64.zip'
+  local pat='-name cvt_*.log -o -name acropsh_*.log -o -name acropsh_*.zip -o -name acropsh.zip -o -name backup_traffic_*.log -o -name Linux64.zip -o -name installer-tmp-*'
 
   # 1. tool leftovers: ~/acronis-installer (files + temp folders), and the
   #    legacy /tmp locations of older versions (files only, narrow names)
@@ -2850,7 +2989,7 @@ cleanup() {
       find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) 2>/dev/null
       find /tmp -maxdepth 1 -type f \( $pat \) 2>/dev/null
       find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) 2>/dev/null
-      find "$OUT_DIR" -maxdepth 1 -name '.cvt_in.*' 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 \( -name '.cvt_in.*' -o -name '.acronis-part.*' \) 2>/dev/null
       # private copies left by kill -9: older than an hour, not in use, and
       # the session that made them (PID in the name) is gone
       find /var/lib -maxdepth 1 -type d -name 'acronis-installer.*.??????' -mmin +60 2>/dev/null \
@@ -2866,7 +3005,14 @@ cleanup() {
   # 0. a registration-token options-file left by an interrupted install
   #    (normally shredded at the end of the install or by the EXIT trap) is
   #    a secret on disk: always shredded, no question asked.
-  mapfile -t toks < <(find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null | sort -u)
+  #    Also in private folders, at any age, but never of a live session.
+  mapfile -t toks < <(
+    { find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null
+      find /var/lib -maxdepth 2 -type f -path '/var/lib/acronis-installer.*.??????/.token-optfile' 2>/dev/null \
+        | while IFS= read -r f; do
+            p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\n' "$f"
+          done
+    } | sort -u)
 
   _cl_size() { du -sb "$1" 2>/dev/null | awk '{print $1}' || du -sk "$1" 2>/dev/null | awk '{print $1 * 1024}'; }
 
@@ -2970,7 +3116,10 @@ manual_install() {
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
     audit "manual mode: direct .bin $BIN_HINT"
-    "$I_RUN"; rc=$?
+    I_SECRET=${ACRONIS_TOKEN:-}
+    _vlog_mark
+    ( _vendor_exec ); rc=$?
+    _save_run_files
     drop_run_copy
     return "$rc"
   fi
