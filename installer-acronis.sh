@@ -775,31 +775,77 @@ _publish() {   # source name [dir] [root]
   return 1
 }
 
-# stdin -> stdout without tokens and passwords: the value in I_SECRET, whatever
-# follows a token / password option, and anything shaped like a registration
-# token. Bash only: as an argument of sed the token would show up in ps.
+# stdin -> stdout without tokens and passwords: the value in I_SECRET, what
+# follows a token / password name or option, an Authorization header, and
+# anything shaped like a registration token. Every other byte stays as it is.
+# Bash only: as an argument of sed the token would show up in ps.
+#   key="a b"  key: 'a b'  "key":"a \"b\""  --key a  key is a  <key>a</key>
+#   <x key="a"/>  <key value="a"/>  name="key" value="a"
+# Without quotes a value ends at the next space: nothing marks its real end.
 I_SECRET=''
 _redact() {
-  local LC_ALL=C l o x
-  local r1='(--[a-z-]*(token|password)[[:space:]]+|([Tt]oken|[Pp]assword)["[:space:]]*[=:]["[:space:]]*)[^[:space:]"]+'
+  local LC_ALL=C l o x v w t nl=$'\n'
+  local q="\\\\?[\"']" s='[[:space:]]*' S='[[:space:]]+'
+  local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
+  local val="($q)?(${S}[A-Za-z_:.-]+=(\"[^\"]*\"|'[^']*'))*${S}[Vv][Aa][Ll][Uu][Ee]$s=$s"
+  local is="$S([Ii][Ss]|[Ww][Aa][Ss])$s:?$S((now|set|changed|reset)$S(to$S)?)?"
+  local auth="[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]($q)?${s}[:=]$s(($q)?([Bb]earer|BEARER|[Bb]asic|BASIC|[Nn]egotiate|NTLM|[Tt]oken|[Aa]pi[Kk]ey)$S)?"
+  local r1="--[A-Za-z-]*$key$S|$key(($q)?$s(:=|=>|=+|:)$s|$val|$is|($S([^<>]*[^/<>])?)?>)" r
+  # a quote only ends a value if something follows that can come after a value
+  local e="],;:.!?})>/&|<[:space:]\\"
+  local dq="^\"([^\"\\]|\\\\.|\"[^$e])*\"" sq="^'([^'\\]|\\\\.|'[^$e])*'"
+  local bare="^([^[:space:]\"'<]|[\"'][^$e]|<[^/[:space:]])+"
   local r2='(^|[^-0-9A-Za-z])([0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4})($|[^-0-9A-Za-z])'
-  while IFS= read -r l || [[ -n $l ]]; do
+  # after "key: " and "key is " these are a status, not a secret
+  local st=' a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
+  while IFS= read -r l || { nl=''; [[ -n $l ]]; }; do
     [[ -n $I_SECRET ]] && l=${l//"$I_SECRET"/[removed]}
-    if [[ $l == *[Tt]oken* || $l == *[Pp]assword* ]]; then
-      o=''
-      while [[ $l =~ $r1 ]]; do
-        x=${BASH_REMATCH[0]}; o+=${l%%"$x"*}${BASH_REMATCH[1]}'[removed]'; l=${l#*"$x"}
+    if [[ $l == *[Tt][Oo][Kk][Ee][Nn]* || $l == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]]; then
+      o='' r=$r1; [[ $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && r+="|$auth"
+      while [[ $l =~ $r ]]; do
+        x=${BASH_REMATCH[0]}; v=''
+        # <key a="b" value="c">: the value is in the tag, not after it
+        [[ $x == *'>' && $x != *'=>' && $x =~ ^$key$val ]] && x=${BASH_REMATCH[0]}
+        t=${l%%"$x"*}; l=${l#*"$x"}; o+=$t$x
+        w=${l%%[[:space:]]*}
+        while [[ $w == *[].,\;:\!?\)] ]]; do w=${w%?}; done
+        if [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
+          t=${t##*<}
+          if [[ "$o" == *'<'* && $t != *[!A-Za-z0-9_.:-]* ]]; then
+            if [[ $l == '<![CDATA['* ]]; then v=${l%%']]>'*}
+            elif [[ $l == *'</'* ]]; then v=${l%%'</'*}
+            elif [[ $l =~ ^[^[:space:]\<]+[[:space:]]*$ ]]; then v=$l
+            fi
+          fi
+        elif [[ $l == '\"'* || $l == "\\'"* ]]; then   # JSON inside a string
+          w=${l:0:2}; o+=$w; l=${l:2}; v=${l%%"$w"*}
+        elif [[ ( $l == \"* && $l =~ $dq ) || ( $l == \'* && $l =~ $sq ) ]]; then
+          v=${BASH_REMATCH[0]}; o+=${v:0:1}; v=${v:1:${#v}-2}; l=${l:1}
+        elif [[ $l == [\"\']* ]]; then   # no end quote: the rest of the line
+          o+=${l:0:1}; l=${l:1}; v=$l
+        elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then :
+        elif [[ $l =~ ^[,\;]([[:space:]]|$) ]]; then :   # token=, next
+        elif [[ $x == *[\"\']*: && $w =~ ^(null|true|false)([],}]|$) ]]; then :
+        elif [[ $x == *: && $l =~ ^:[A-Za-z0-9_~:]+\( ]]; then :   # Token::parse()
+        elif [[ $x == *[\"\']* && $l == [\{\[]* ]]; then   # "key": {...}
+          t='}'; [[ $l == '['* ]] && t=']'
+          v=${l%%"$t"*}; [[ $v != "$l" ]] && v+=$t
+        elif [[ $x == *= && $t == *[\"\']* && ${t##*[\"\']} != *[!A-Za-z0-9_-]* ]]; then
+          w=${t%"${t##*[\"\']}"}; v=${l%%"${w: -1}"*}   # "key=a b"
+        elif [[ $l =~ $bare ]]; then v=${BASH_REMATCH[0]}
+        fi
+        [[ -n $v ]] && { o+='[removed]'; l=${l#"$v"}; }
       done
       l=$o$l
     fi
     if [[ $l == *[0-9A-Za-z]-????-* ]]; then
       o=''
       while [[ $l =~ $r2 ]]; do
-        x=${BASH_REMATCH[2]}; o+=${l%%"$x"*}'[removed]'; l=${l#*"$x"}
+        x=${BASH_REMATCH[0]}; o+=${l%%"$x"*}${BASH_REMATCH[1]}'[removed]'; l=${BASH_REMATCH[3]}${l#*"$x"}
       done
       l=$o$l
     fi
-    printf '%s\n' "$l"
+    printf '%s%s' "$l" "$nl"
   done
 }
 
