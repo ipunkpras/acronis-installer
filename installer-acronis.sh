@@ -804,9 +804,11 @@ _publish() {   # source name [dir] [root]
 #   key="a b"  key: 'a b'  "key":"a \"b\""  --key a  key is a  <key>a</key>
 #   <x key="a"/>  <key value="a"/>  name="key" value="a"
 # Without quotes a value ends at the next space: nothing marks its real end.
+# The patterns get very slow on long lines. So a line over 4096 bytes with one
+# of the names in it is replaced as a whole, never printed in part.
 I_SECRET=''
 _redact() {
-  local LC_ALL=C l o x v w t nl=$'\n'
+  local LC_ALL=C l o x v w t nl=$'\n' big i m n eof=0
   local q="\\\\?[\"']" s='[[:space:]]*' S='[[:space:]]+'
   local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
   local val="($q)?(${S}[A-Za-z_:.-]+=(\"[^\"]*\"|'[^']*'))*${S}[Vv][Aa][Ll][Uu][Ee]$s=$s"
@@ -820,10 +822,27 @@ _redact() {
   local r2='(^|[^-0-9A-Za-z])([0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4})($|[^-0-9A-Za-z])'
   # after "key: " and "key is " these are a status, not a secret
   local st=' a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
-  while IFS= read -r l || { nl=''; [[ -n $l ]]; }; do
+  while (( ! eof )); do
+    IFS= read -r l || { eof=1 nl=''; [[ -n $l ]] || break; }
+    big=() i=-1 o=''
+    if (( ${#l} > 4096 )); then
+      # A long line is cut in pieces: working on one long string is slow. The whole
+      # line is read first, because old bash loses what follows a NUL byte.
+      while IFS= read -r -n 4096 v || [[ -n $v ]]; do big+=("$v"); done < <(printf '%s' "$l")
+      i=0 n=0 x='' w=''
+      for v in "${big[@]}"; do
+        x+=$v; n=$(( n + ${#v} ))
+        [[ $x == *[Tt][Oo][Kk][Ee][Nn]* || $x == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $x == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && w=y
+        x=${v: -16}
+      done
+      if [[ -n $w ]]; then
+        printf '[line of %d bytes removed: it may contain a token or password]%s' "$n" "$nl"; continue
+      fi
+      l=''
+    fi
     [[ -n $I_SECRET ]] && l=${l//"$I_SECRET"/[removed]}
     if [[ $l == *[Tt][Oo][Kk][Ee][Nn]* || $l == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]]; then
-      o='' r=$r1; [[ $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && r+="|$auth"
+      r=$r1; [[ $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && r+="|$auth"
       while [[ $l =~ $r ]]; do
         x=${BASH_REMATCH[0]}; v=''
         # <key a="b" value="c">: the value is in the tag, not after it
@@ -860,14 +879,32 @@ _redact() {
       done
       l=$o$l
     fi
-    if [[ $l == *[0-9A-Za-z]-????-* ]]; then
-      o=''
-      while [[ $l =~ $r2 ]]; do
-        x=${BASH_REMATCH[0]}; o+=${l%%"$x"*}${BASH_REMATCH[1]}'[removed]'; l=${BASH_REMATCH[3]}${l#*"$x"}
-      done
-      l=$o$l
-    fi
-    printf '%s%s' "$l" "$nl"
+    while :; do
+      if (( i >= 0 )); then
+        # A long line goes in pieces. The end of a piece (o: its last characters)
+        # waits for the next one, so that no secret is cut in two.
+        o+=${big[i]}; i=$(( i + 1 ))
+        [[ -n $I_SECRET ]] && o=${o//"$I_SECRET"/[removed]}
+        if (( i == ${#big[@]} )); then l=$o i=-1
+        else
+          m=$(( ${#I_SECRET} > 16 ? ${#I_SECRET} : 16 )); (( ${#o} > m + 80 )) || continue
+          l=${o:0:${#o}-m}; x=${l: -80}; w=${x##*[!0-9A-Za-z-]}
+          [[ $w == "$x" ]] && w=${x: -15}   # inside a word that is too long for a token
+          o=$w${o: -m}; l=${l:0:${#l}-${#w}}
+        fi
+      fi
+      v=$o
+      if [[ $l == *[0-9A-Za-z]-????-* ]]; then
+        o=''
+        while [[ $l =~ $r2 ]]; do
+          x=${BASH_REMATCH[0]}; o+=${l%%"$x"*}${BASH_REMATCH[1]}'[removed]'; l=${BASH_REMATCH[3]}${l#*"$x"}
+        done
+        l=$o$l
+      fi
+      printf '%s' "$l"; o=$v
+      (( i < 0 )) && break
+    done
+    printf '%s' "$nl"
   done
 }
 
