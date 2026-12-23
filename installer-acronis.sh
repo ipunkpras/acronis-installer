@@ -231,6 +231,9 @@ readonly VERSION="3.4.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
 
 
 set -uo pipefail
+# The token stays a variable of this script, but no program started from here
+# inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
+export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
@@ -1454,7 +1457,7 @@ install_prepare() {
   # kept config still holds the machine's registration.
   step "Registration token"
   if [[ $MODE == cli ]]; then
-    I_TOKEN=${ACRONIS_TOKEN:-}
+    I_TOKEN=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
     [[ -z $I_TOKEN ]] && { error "ACRONIS_TOKEN required in cli mode"; log_msg "ERROR: no token"; return 1; }
     info "Token: from ACRONIS_TOKEN (hidden)"
   elif (( REINSTALL )); then
@@ -3181,7 +3184,7 @@ manual_install() {
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
     audit "manual mode: direct .bin $BIN_HINT"
-    I_SECRET=${ACRONIS_TOKEN:-}
+    I_SECRET=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
     _vlog_mark
     ( _vendor_exec ); rc=$?
     _save_run_files
