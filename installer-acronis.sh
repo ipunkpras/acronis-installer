@@ -1149,7 +1149,9 @@ show_main_menu() {
 # plain su can keep HOME and the variables of the user, and a ~/.curlrc or
 # ~/.wgetrc can write any file. So: no config files, HOME of root, and only
 # the variables listed here. Proxies stay, many servers need them; the CA
-# certificates are always those of the system, so a proxy cannot fake https.
+# certificates are always those of the system. So a proxy cannot fake what curl
+# downloads over https (.bin, CVT, acropsh). It can fake the version and file
+# lists: fetch_page retries without checking the certificate.
 # Never returns: call it in a subshell, then $! is curl or wget itself.
 _fetch() {   # curl|wget args
   local p=$1 v; shift
@@ -1165,7 +1167,9 @@ _fetch() {   # curl|wget args
   export WGETRC=/dev/null   # wget 1.14 (CentOS 7) has no --no-config
   exec wget "$@"
 }
-# wget with --no-check-certificate fallback (self-signed on some tenants)
+# wget with --no-check-certificate fallback (self-signed on some tenants).
+# Known gap (H4): whoever controls the network or the proxy can then forge these
+# lists, for example to offer only an old version.
 fetch_page() {
   local url=$1 out
   out=$(_fetch wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }

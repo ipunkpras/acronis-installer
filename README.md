@@ -325,6 +325,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 
 **Known, not yet fixed (tracked separately):**
 
+* **H4** — the version list and the file list are fetched again *without* checking the certificate if the first try fails. Someone who controls the network or the proxy can therefore forge these lists, for example to make the tool install an older version. The `.bin` itself is downloaded with a certificate check from an `https` portal, so it still comes from the real server. Removing the retry belongs to H4.
 * **W1** — when copying its *own* logs (`audit.log`, install logs) into `~/acronis-installer/`, root still follows a symlink the invoking user may have planted there, so it can be made to append to a file outside the workspace. The new `_publish` path (vendor log, reports, installer text) is not affected. Fix planned.
 * **W2** — under plain `su` the invoking user's `PATH` is kept, so commands the script runs before it sets its own `PATH` resolve against user-writable directories. The installer/acropsh/CVT execution itself now uses a fixed `PATH`; a script-wide fix is planned.
 
