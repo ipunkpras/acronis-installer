@@ -234,6 +234,25 @@ set -uo pipefail
 # The token stays a variable of this script, but no program started from here
 # inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
 export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
+# sudo -E and plain su also keep variables of the user that make programs run
+# or load the user's files, and all of them run as root here. This is a list of
+# the known ones: locale, TERM, proxies and everything else still get through.
+for _v in $(compgen -e); do
+  case $_v in
+    LD_*|BASH_ENV|BASH_XTRACEFD|BASH_LOADABLES_PATH|ENV|CDPATH|GLOBIGNORE|POSIXLY_CORRECT|\
+    GCONV_PATH|LOCPATH|NLSPATH|GETCONF_DIR|GLIBC_*|MALLOC_*|TERMINFO*|TERMCAP|\
+    HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_*|\
+    APT_*|DPKG_*|DEBCONF_*|RPM_*|DNF*|LIBDNF*|LIBREPO_*|LIBSOLV_*|SOLV_*|YUM*|ZYPP*|\
+    PYTHON*|PERL*|AWK*|GAWK*|GREP_*|PS_*|LIBPROC*|PROC_*|MODPROBE_*|\
+    TAR_*|TAPE|GZIP*|BZIP*|XZ_*|ZSTD_*|UNZIP*|ZIP*|\
+    BROWSER|PAGER|MANPAGER|EDITOR|VISUAL|LESS*|SYSTEMD_*|DBUS_*|XDG_*|\
+    OPENSSL_*|SSL*|GNUTLS_*|NSS_*|P11_KIT_*|CURL_*|WGET*|SYSTEM_WGETRC|NETRC|\
+    GNUPG*|GPG_*|SSH_ASKPASS*|SSH_SK_*|KRB5_*|GSS_*|\
+    MAKE*|GNUMAKEFLAGS|MFLAGS|CROSS_COMPILE|KBUILD_*|GCC_*|COMPILER_PATH) unset "$_v";;
+  esac
+done
+unset _v
+export HOME=/root   # ~/.rpmmacros and ~/.debconfrc can run commands too
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
