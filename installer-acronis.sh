@@ -1191,15 +1191,20 @@ _remote_size() {   # url -> bytes, 0 = unknown
   _fetch curl -sIL --max-time 20 "$1" 2>/dev/null \
     | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r'
 }
+_cert_hint() {
+  error "The certificate of the server is not trusted, so nothing was downloaded"
+  ui_line "Private CA? Add it to the trust store of the system (update-ca-certificates or"
+  ui_line "update-ca-trust). CURL_CA_BUNDLE, SSL_CERT_FILE and ~/.curlrc are ignored."
+}
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
 # 3.0.0: Vite-style progress line  ◒  label  ████████░░░░  45%  120M / 260M  12s
 download() {
-  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0
+  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0 cert='60|77'
   expected=$(_remote_size "$url")
   if command -v curl >/dev/null 2>&1; then
     _fetch curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
   else
-    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!
+    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!; cert=5
   fi
   BG_PID=$pid
   t0=$SECONDS
@@ -1227,6 +1232,7 @@ download() {
     rm -f "$dest.tmp"
     printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
       "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
+    [[ "|$cert|" == *"|$rc|"* ]] && _cert_hint   # exit codes of curl / wget for it
     return 1
   fi
   mv -f "$dest.tmp" "$dest"
@@ -2680,10 +2686,11 @@ _run_cvt() {   # private folder
 
 ##############  ACROPSH  ######################
 _fetch_acropsh() {   # url user-agent cookiejar zip
-  local code
+  local code rc
   ( _fetch curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null )
-  code=$( ( _fetch curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w '%{http_code}' "$1&download=1" 2>/dev/null ) || echo 000)
-  [[ $code == 200 ]]
+  code=$(_fetch curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w '%{http_code}' "$1&download=1" 2>/dev/null); rc=$?
+  [[ $rc == 60 || $rc == 77 ]] && return "$rc"   # certificate not trusted
+  [[ $rc == 0 && $code == 200 ]]
 }
 run_acropsh() {
   # Official source (KB 67276). SharePoint rejects anonymous direct downloads
@@ -2702,6 +2709,7 @@ run_acropsh() {
   code=$?
   rm -f "$cookiejar"
 
+  [[ $code == 60 || $code == 77 ]] && _cert_hint
   if [[ $code -ne 0 ]]; then
     _drop_private "$w"
     zip_file="$OUT_DIR/acropsh.zip"
