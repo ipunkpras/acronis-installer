@@ -78,13 +78,24 @@ Old fonts / serial consoles: `ACRONIS_ASCII=1` switches to plain ASCII symbols. 
 Every option is reached with the arrow keys + Enter, or directly with its shortcut letter.
 
 ### Install agent `(i)`
-1. **Installer source** — the tool looks for an agent installer already on the machine (`*AgentFor*Linux*.bin` in `~/acronis-installer/`, the folder you started the script from, and `/tmp`; newest first). If one is found you choose: **use the local file** (no portal, no download) or **Download from portal**. If none is found it goes straight to the download.
+1. **Installer source** — the tool looks for an agent installer already on the machine (`*AgentFor*Linux*.bin` in `~/acronis-installer/` and the folder you started the script from; newest first). `/tmp` is not searched. See *Which local files are accepted* below. If one is found you choose: **use the local file** (no portal, no download) or **Download from portal**. If none is found it goes straight to the download.
 2. *Download only:* pick the **portal** (Datacomm preset, or a custom download-base URL + optional `-C` registration server).
 3. *Download only:* the version list is fetched live — pick one (newest first, marked *latest*).
 4. *Download only:* installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to a keyword filter + list on unsupported arch. Then it is downloaded (validated, progress bar).
 5. Enter your **Registration Token** — input is masked (`•••`), and the token goes into a mode-600 options-file (never visible in `ps`, shredded after install or on Ctrl-C).
 6. Pick an optional component (standard agent is the default), and whether to enable the installer debug log.
 7. Install with live output + a heartbeat every 30 s, verify `acronis_mms` is active, then offer to delete the installer file.
+
+**Which local files are accepted** (also for `ACRONIS_BIN`): the tool trusts root and the user who ran `sudo` or plain `su`, nobody else.
+* Owned by root: accepted. Put it there with `sudo cp` **under a new name**: copying over an existing file keeps its old owner. Or run `sudo chown root <file>`.
+* Owned by you, the user who ran `sudo` or `su`: never preselected. You see its name, owner, size and SHA-256 and must answer Yes (default No). In `cli` mode it is refused.
+* Refused: files of other users, symlinks, extra hard links, files that a group or others can write to, and folders that are symlinks, world-writable or owned by another user. A group-writable folder only gives a warning. `ACRONIS_BIN` may point to a root-owned file in `/tmp`.
+
+**With `su`:** plain `su` keeps your user name, so the tool uses `~/acronis-installer` in *your* home and the rules above apply to you, as with `sudo`. `su -` is a full root login: the tool uses `/root/acronis-installer`, and only files and folders of root are accepted.
+
+**Folder links:** the last folder of a path may not be a symlink. A symlink that belongs to root is accepted higher up in the path and when written as `folder/.`. If you start the tool inside such a folder, `ACRONIS_BIN=./file` is accepted, and so is a bare file name in `manual` mode; a bare name in `cli` mode and the menu search are refused. The real folder and file behind it are always checked.
+
+Root runs a verified private copy in `/var/lib/acronis-installer.<PID>.*/`, so the file cannot be swapped after the check. The copy is removed when the installer ends. This needs free space for the copy plus 100 MB. These checks do not cover installers downloaded by the tool itself, and they do not prove that Acronis made the file.
 
 A local file whose name does not match this machine's architecture triggers a warning and a "Use it anyway?" question.
 
@@ -122,8 +133,8 @@ Agent version, registered agents with versions, feature directories under `/usr/
 
 ### acropsh health check `(a)`
 Downloads and runs the official Acronis Linux agent health check (`main.py` / `linuxAgentChecks.py`). The HTML report lands in
-`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, save the zip manually as
-`~/acronis-installer/acropsh.zip` and rerun — the manual zip is kept for later runs. Needs `python3`.
+`~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, download the zip in a browser, copy it with
+`sudo cp <zip> ~/acronis-installer/acropsh.zip` (remove an old `acropsh.zip` first) and rerun. It is checked like a local installer (see *Which local files are accepted*), and you are always asked before it runs (default No). `/tmp/acropsh.zip` is no longer used. The manual zip is kept for later runs. Needs `python3`.
 
 ### CVT port checker `(c)`
 Downloads and runs the **MSP Port Checker** to verify every required port to `cloudbackup.datacomm.co.id`.
@@ -155,7 +166,7 @@ Bundles logs + reports (incl. `service_logs_*.tar.gz`) into one tarball and send
 Default destination is `acronis-collected` in the remote user's home. Installer `.bin` files are never included.
 
 ### Clean artifacts `(k)`
-Lists the leftover files of this tool with their size — `cvt_*.log`, `acropsh_*.log/zip`, `acropsh.zip`, `backup_traffic_*.log`, `Linux64.zip`, temp folders `installer-tmp/`, `cvt_tool/`, `acropsh_x_*/` — in `~/acronis-installer/` and legacy `/tmp`, then asks **Delete the leftovers?** (default Yes). Kept `CyberProtect_AgentFor*.bin` installers are asked separately (**default No** — kept so Install / Reinstall can reuse them). A registration-token file left by an interrupted install is always shredded. Ends with `Cleanup completed — N item(s) removed, X freed`. Reports, install logs and the audit log are never touched.
+Lists the leftover files of this tool with their size — `cvt_*.log`, `acropsh_*.log/zip`, `acropsh.zip`, `backup_traffic_*.log`, `Linux64.zip`, temp folders `installer-tmp/`, `cvt_tool/`, `acropsh_x_*/` — in `~/acronis-installer/` and legacy `/tmp`, plus private copies in `/var/lib/acronis-installer.*` left by a killed run (older than an hour, session ended, not in use), then asks **Delete the leftovers?** (default Yes). Kept `CyberProtect_AgentFor*.bin` installers are asked separately (**default No** — kept so Install / Reinstall can reuse them). A registration-token file left by an interrupted install is always shredded. Ends with `Cleanup completed — N item(s) removed, X freed`. Reports, install logs and the audit log are never touched.
 
 ### Help `(h)` · Exit `(q)`
 Built-in guide: pick a topic from a one-screen list (same letters as the menu). Every feature has a short page — **What it does · When to use it · You need · Steps · Result & files · Tips**. Not sure where to start? **Which feature should I use?** maps a situation (e.g. "backup stuck in the portal") to the right feature. Also: **Keys & settings** and **Files & contact**. `Esc`/`q` back to the menu · `q` in the menu quits to the shell.
@@ -256,7 +267,7 @@ ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
 | `ACRONIS_COMPONENT` | e.g. `AgentForProxmox` | standard agent |
 | `ACRONIS_DEBUG` | `1` = installer `-d` verbose log | off |
 | `ACRONIS_KEEP_BIN` | `1` = keep the downloaded `.bin` | delete |
-| `ACRONIS_BIN` | Path to a local agent `.bin` — skips the portal download (never deleted afterwards) | download |
+| `ACRONIS_BIN` | Path to a local agent `.bin` — skips the portal download (never deleted afterwards). In `cli` mode the file **must belong to root** and is refused otherwise | download |
 | `ACRONIS_ASCII` | `1` = plain ASCII symbols (old fonts / serial consoles), any mode | off |
 | `NO_COLOR` | any value = no colours (also automatic when output is piped) | colours on |
 
@@ -293,6 +304,16 @@ Behavior: missing token / unknown version / bad component → clean error messag
 ## 🗺️ Changelog
 
 Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
+
+<details><summary><b>Unreleased</b> — SECURITY: untrusted files are no longer run or packed as root</summary>
+
+* **Installer**: `/tmp` is no longer searched. A local installer or `ACRONIS_BIN` must pass an ownership and permission check and runs from a verified private copy in `/var/lib/acronis-installer.*`. A file that belongs to the user who ran `sudo` or plain `su` needs a Yes (default No). In `cli` mode `ACRONIS_BIN` must belong to root.
+* **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run.
+* **acropsh**: `/tmp/acropsh.zip` is no longer used. `~/acronis-installer/acropsh.zip` gets the same check and always needs a Yes (default No).
+* **Transfer outputs**: packs only files from `~/acronis-installer/`; old acropsh reports in `/tmp` are no longer collected. File names with spaces, quotes or a leading `-` are kept and can never act as `tar` options. If packing fails, nothing is sent.
+* Without a terminal, only `y` or `yes` now counts as Yes.
+
+</details>
 
 <details><summary><b>3.4.0</b> — NEW: Collect service logs</summary>
 
