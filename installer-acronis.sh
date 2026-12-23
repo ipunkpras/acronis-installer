@@ -235,8 +235,11 @@ set -uo pipefail
 # inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
 export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
 # sudo -E and plain su also keep variables of the user that make programs run
-# or load the user's files, and all of them run as root here. This is a list of
-# the known ones: locale, TERM, proxies and everything else still get through.
+# or load the user's files, and all of them run as root here. The known ones are
+# removed for good. That list can miss a name, so of the rest the programs that
+# this tool starts only inherit the few allowed here. Only the Acronis installer
+# also gets the others back (_vendor_exec): what it needs is not known.
+VENDOR_ENV=()
 for _v in $(compgen -e); do
   case $_v in
     LD_*|BASH_ENV|BASH_XTRACEFD|BASH_LOADABLES_PATH|ENV|CDPATH|GLOBIGNORE|POSIXLY_CORRECT|\
@@ -249,10 +252,14 @@ for _v in $(compgen -e); do
     OPENSSL_*|SSL*|GNUTLS_*|NSS_*|P11_KIT_*|CURL_*|WGET*|SYSTEM_WGETRC|NETRC|\
     GNUPG*|GPG_*|SSH_ASKPASS*|SSH_SK_*|KRB5_*|GSS_*|\
     MAKE*|GNUMAKEFLAGS|MFLAGS|CROSS_COMPILE|KBUILD_*|GCC_*|COMPILER_PATH) unset "$_v";;
+    PATH|HOME|TERM|LANG|LC_*|_|\
+    http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY|HTTP_PROXY) ;;
+    *) export -n "${_v?}"; VENDOR_ENV+=("$_v");;
   esac
 done
 unset _v
 export HOME=/root   # ~/.rpmmacros and ~/.debconfrc can run commands too
+SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
@@ -763,9 +770,14 @@ _private_exec() {   # private-dir program [args]
   done
   cd -- "$w" || exit 126
   exec env HOME="$w/home" TMPDIR="$w/tmp" \
-    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$@"
+    PATH=$SYS_PATH "$@"
 }
-_vendor_exec() { _private_exec "${I_RUN%/*}" "$I_RUN" "$@"; }
+# The Acronis installer keeps the user's other variables, see VENDOR_ENV. Like
+# _private_exec it never returns, so call it in a subshell.
+_vendor_exec() {
+  (( ${#VENDOR_ENV[@]} )) && export -- "${VENDOR_ENV[@]}"
+  _private_exec "${I_RUN%/*}" "$I_RUN" "$@"
+}
 
 # Copies a file into the output folder. The user controls that folder, so a
 # planted link, FIFO or hard link must never be followed or written to: the
@@ -2429,6 +2441,7 @@ transfer_outputs() {
   (
     local helper path_ok fb
     local -a common=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10) pre=(env)
+    [[ -n ${SSH_AUTH_SOCK:-} ]] && export SSH_AUTH_SOCK   # keys of the user's agent
     if [[ -n $pw ]]; then
       helper=$(mktemp)
       trap 'rm -f "$helper"' EXIT
@@ -3224,6 +3237,7 @@ cleanup() {
 
 ##############  UNZIP HELPER  #################
 check_and_install_unzip() {
+  local PATH=$SYS_PATH
   command -v unzip >/dev/null 2>&1 && return 0
   warn "unzip not found — installing ..."
   if   command -v apt-get >/dev/null 2>&1; then run_bg "Installing unzip (apt)" bash -c 'apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1'
