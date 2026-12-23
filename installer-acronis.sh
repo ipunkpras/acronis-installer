@@ -1040,11 +1040,31 @@ show_main_menu() {
 }
 
 ##############  FETCH HELPER  ##################
+# The only way curl and wget are started. They run as root, but sudo -E and
+# plain su can keep HOME and the variables of the user, and a ~/.curlrc or
+# ~/.wgetrc can write any file. So: no config files, HOME of root, and only
+# the variables listed here. Proxies stay, many servers need them; the CA
+# certificates are always those of the system, so a proxy cannot fake https.
+# Never returns: call it in a subshell, then $! is curl or wget itself.
+_fetch() {   # curl|wget args
+  local p=$1 v; shift
+  for v in $(compgen -e); do
+    case $v in
+      PATH|LANG|LC_ALL|LC_CTYPE|http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY) ;;
+      *) export -n "${v?}";;
+    esac
+  done
+  export HOME=/root
+  [[ $p == curl ]] && exec curl -q "$@"   # -q only works as the first option
+  wget --no-config --version >/dev/null 2>&1 && exec wget --no-config "$@"
+  export WGETRC=/dev/null   # wget 1.14 (CentOS 7) has no --no-config
+  exec wget "$@"
+}
 # wget with --no-check-certificate fallback (self-signed on some tenants)
 fetch_page() {
   local url=$1 out
-  out=$(wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
-  out=$(wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
+  out=$(_fetch wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
+  out=$(_fetch wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
   return 1
 }
 # 3.0.0: file variant so the fetch can run under run_bg (spinner)
@@ -1059,7 +1079,7 @@ _ui_progress() {   # pct [width]
   printf '%s%s%s%s%s' "$CYAN" "${a// /$S_FULL}" "$GRAY" "${b// /$S_EMPTY}" "$RESET"
 }
 _remote_size() {   # url -> bytes, 0 = unknown
-  curl -sIL --max-time 20 "$1" 2>/dev/null \
+  _fetch curl -sIL --max-time 20 "$1" 2>/dev/null \
     | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r'
 }
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
@@ -1068,9 +1088,9 @@ download() {
   local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0
   expected=$(_remote_size "$url")
   if command -v curl >/dev/null 2>&1; then
-    curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
+    _fetch curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
   else
-    wget -q -O "$dest.tmp" "$url" & pid=$!
+    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!
   fi
   BG_PID=$pid
   t0=$SECONDS
@@ -2550,6 +2570,12 @@ _run_cvt() {   # private folder
 }
 
 ##############  ACROPSH  ######################
+_fetch_acropsh() {   # url user-agent cookiejar zip
+  local code
+  ( _fetch curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null )
+  code=$( ( _fetch curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w '%{http_code}' "$1&download=1" 2>/dev/null ) || echo 000)
+  [[ $code == 200 ]]
+}
 run_acropsh() {
   # Official source (KB 67276). SharePoint rejects anonymous direct downloads
   # with 401 unless the share page was visited first (session cookie).
@@ -2563,10 +2589,7 @@ run_acropsh() {
   zip_file="$w/acropsh.zip"
 
   # 2.3.0: two-step download — visit page for cookie, then fetch with it
-  run_bg "Downloading acropsh" bash -c '
-    curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null
-    code=$(curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w "%{http_code}" "$1&download=1" 2>/dev/null || echo 000)
-    [ "$code" = 200 ]' _ "$acropsh_url" "$share_ua" "$cookiejar" "$zip_file"
+  run_bg "Downloading acropsh" _fetch_acropsh "$acropsh_url" "$share_ua" "$cookiejar" "$zip_file"
   code=$?
   rm -f "$cookiejar"
 
