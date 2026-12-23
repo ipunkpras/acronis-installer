@@ -238,7 +238,8 @@ export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
 # or load the user's files, and all of them run as root here. The known ones are
 # removed for good. That list can miss a name, so of the rest the programs that
 # this tool starts only inherit the few allowed here. Only the Acronis installer
-# also gets the others back (_vendor_exec): what it needs is not known.
+# (and the env that starts it) gets the others back, see _private_exec: what it
+# needs is not known.
 VENDOR_ENV=()
 for _v in $(compgen -e); do
   case $_v in
@@ -254,6 +255,7 @@ for _v in $(compgen -e); do
     MAKE*|GNUMAKEFLAGS|MFLAGS|CROSS_COMPILE|KBUILD_*|GCC_*|COMPILER_PATH) unset "$_v";;
     PATH|HOME|TERM|LANG|LC_*|_|\
     http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY|HTTP_PROXY) ;;
+    TZ) export -n TZ;;   # back for the vendor in _private_exec
     *) export -n "${_v?}"; VENDOR_ENV+=("$_v");;
   esac
 done
@@ -760,7 +762,10 @@ _room() {   # bytes MB [factor]
 # the private folder, which is checked again right before the start: safe
 # because only root can write there or in any folder above it, not because of
 # the variables. Never returns: replaces the (sub)shell, so $! is the program.
-_private_exec() {   # private-dir program [args]
+# "vendor" gives the program the variables in VENDOR_ENV back, but only after the
+# check, because that starts programs too. It is an argument and not a variable,
+# since the user could have set a variable.
+_private_exec() {   # private-dir vendor|clean program [args]
   local w=$1 d; shift
   for d in "$w" "$w/home" "$w/tmp"; do
     [[ $d == "$w" || -e $d ]] || mkdir -m 700 -- "$d"
@@ -769,15 +774,16 @@ _private_exec() {   # private-dir program [args]
     fi
   done
   cd -- "$w" || exit 126
+  if [[ $1 == vendor ]]; then
+    (( ${#VENDOR_ENV[@]} )) && export -- "${VENDOR_ENV[@]}"
+    # not exported here: bash may open the file that TZ names (seen on EL)
+    [[ -n ${TZ+x} ]] && set -- "$1" "TZ=$TZ" "${@:2}"
+  fi
+  shift
   exec env HOME="$w/home" TMPDIR="$w/tmp" \
     PATH=$SYS_PATH "$@"
 }
-# The Acronis installer keeps the user's other variables, see VENDOR_ENV. Like
-# _private_exec it never returns, so call it in a subshell.
-_vendor_exec() {
-  (( ${#VENDOR_ENV[@]} )) && export -- "${VENDOR_ENV[@]}"
-  _private_exec "${I_RUN%/*}" "$I_RUN" "$@"
-}
+_vendor_exec() { _private_exec "${I_RUN%/*}" vendor "$I_RUN" "$@"; }
 
 # Copies a file into the output folder. The user controls that folder, so a
 # planted link, FIFO or hard link must never be followed or written to: the
@@ -2669,7 +2675,7 @@ _run_cvt() {   # private folder
   mkfifo -m 600 "$fifo" || { error "Cannot create the password pipe"; return 1; }
   { printf '%s\n' "$PASSWORD"; exec cat; } < /dev/tty > "$fifo" &
   BG_PID=$!
-  ( _private_exec "$w" timeout 300 "$exe" -u="$LOGIN" -h="$PORTAL_HOST" ) < "$fifo" 2>&1 | tee "$output_file"
+  ( _private_exec "$w" clean timeout 300 "$exe" -u="$LOGIN" -h="$PORTAL_HOST" ) < "$fifo" 2>&1 | tee "$output_file"
   local rc=${PIPESTATUS[0]}
   kill "$BG_PID" 2>/dev/null; BG_PID=''
   rm -f "$fifo"
@@ -2790,7 +2796,7 @@ run_acropsh() {
   else error "No main.py or linuxAgentChecks.py found"
   fi
   if [[ -n $py ]]; then
-    ( _private_exec "$w" bash -c 'cd -- "$1" && exec python3 "$2"' _ "$target_dir" "$py" ); rc=$?
+    ( _private_exec "$w" clean bash -c 'cd -- "$1" && exec python3 "$2"' _ "$target_dir" "$py" ); rc=$?
   fi
 
   local report="" moved=""
