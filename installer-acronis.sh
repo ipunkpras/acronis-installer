@@ -231,6 +231,37 @@ readonly VERSION="3.4.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
 
 
 set -uo pipefail
+# The token stays a variable of this script, but no program started from here
+# inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
+export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
+# sudo -E and plain su also keep variables of the user that make programs run
+# or load the user's files, and all of them run as root here. The known ones are
+# removed for good. That list can miss a name, so of the rest the programs that
+# this tool starts only inherit the few allowed here. Only the Acronis installer
+# (and the env that starts it) gets the others back, see _private_exec: what it
+# needs is not known.
+VENDOR_ENV=()
+for _v in $(compgen -e); do
+  case $_v in
+    LD_*|BASH_ENV|BASH_XTRACEFD|BASH_LOADABLES_PATH|ENV|CDPATH|GLOBIGNORE|POSIXLY_CORRECT|\
+    GCONV_PATH|LOCPATH|NLSPATH|GETCONF_DIR|GLIBC_*|MALLOC_*|TERMINFO*|TERMCAP|\
+    HOSTALIASES|LOCALDOMAIN|RES_OPTIONS|RESOLV_*|\
+    APT_*|DPKG_*|DEBCONF_*|RPM_*|DNF*|LIBDNF*|LIBREPO_*|LIBSOLV_*|SOLV_*|YUM*|ZYPP*|\
+    PYTHON*|PERL*|AWK*|GAWK*|GREP_*|PS_*|LIBPROC*|PROC_*|MODPROBE_*|\
+    TAR_*|TAPE|GZIP*|BZIP*|XZ_*|ZSTD_*|UNZIP*|ZIP*|\
+    BROWSER|PAGER|MANPAGER|EDITOR|VISUAL|LESS*|SYSTEMD_*|DBUS_*|XDG_*|\
+    OPENSSL_*|SSL*|GNUTLS_*|NSS_*|P11_KIT_*|CURL_*|WGET*|SYSTEM_WGETRC|NETRC|\
+    GNUPG*|GPG_*|SSH_ASKPASS*|SSH_SK_*|KRB5_*|GSS_*|\
+    MAKE*|GNUMAKEFLAGS|MFLAGS|CROSS_COMPILE|KBUILD_*|GCC_*|COMPILER_PATH) unset "$_v";;
+    PATH|HOME|TERM|LANG|LC_*|_|\
+    http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY|HTTP_PROXY) ;;
+    TZ) export -n TZ;;   # back for the vendor in _private_exec
+    *) export -n "${_v?}"; VENDOR_ENV+=("$_v");;
+  esac
+done
+unset _v
+export HOME=/root   # ~/.rpmmacros and ~/.debconfrc can run commands too
+SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
@@ -592,10 +623,11 @@ pause() {
 
 # 3.0.0: files that must never outlive the script (token options-file,
 # askpass helper, staging dirs) — removed on ANY exit, Ctrl-C included
-CLEANUP_FILES=()
+CLEANUP_FILES=() BG_PID=''   # BG_PID: background helper that must not outlive us
 on_exit() {
   local f
   ui_cursor_show
+  [[ -n $BG_PID ]] && kill "$BG_PID" 2>/dev/null && wait "$BG_PID" 2>/dev/null
   for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
     [[ -e $f ]] || continue
     if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
@@ -681,8 +713,10 @@ _trust_open() {   # file [allow_sticky]
 }
 _trusted_file() { _trust_open "$@" || return 1; exec 9<&-; }
 
-# Work folder for the copies, in /var/lib because that whole path belongs to
-# root (the output dir can be renamed, /tmp may be mounted noexec). The name
+# Work folder for everything root executes, in /var/lib because that whole path
+# belongs to root (the output dir can be renamed, /tmp may be mounted noexec):
+#   <name>.bin  .token-optfile  home/ = HOME  tmp/ = TMPDIR and --tmp-dir
+# The output dir only gets copies (_publish) and nothing is run there. The name
 # holds the PID of this session, so that Clean artifacts in another session
 # leaves it alone. (Keeping a descriptor open instead would leak it into the
 # installer and the services it starts.)
@@ -706,11 +740,190 @@ _drop_private() {   # dir [pid of the installer]
       sleep 2
       while _alive "$pid" || _private_busy "$d"; do sleep 2; done
       rm -rf -- "$d" ) </dev/null >/dev/null 2>&1 &
-    audit "private copy $d still in use, removed when the installer ends"
-    warn "The installer is still running. Its private copy $d"$'\n'"is removed when it ends."
+    audit "private folder $d still in use, removed when its program ends"
+    warn "A program is still running in the private folder $d"$'\n'"The folder is removed when it ends."
   else
     rm -rf -- "$d"
   fi
+}
+
+# Room in /var/lib for <factor> times this many bytes plus some MB?
+_room() {   # bytes MB [factor]
+  local n f
+  n=$(( $1 * ${3:-2} / 1024 + $2 * 1024 ))
+  f=$(df -Pk /var/lib 2>/dev/null | awk 'NR==2 {print $4}')
+  [[ $f =~ ^[0-9]+$ ]] && (( f >= n )) && return 0
+  _no "not enough free space in /var/lib: $(( n / 1024 )) MB needed, $(( ${f:-0} / 1024 )) MB free"
+}
+
+# The only way a program from a private folder is started. The Acronis wrapper
+# unpacks the real installer to $HOME, that one loads its libraries from $HOME
+# and unpacks its packages to --tmp-dir, all by path. So all of these point into
+# the private folder, which is checked again right before the start: safe
+# because only root can write there or in any folder above it, not because of
+# the variables. Never returns: replaces the (sub)shell, so $! is the program.
+# "vendor" gives the program the variables in VENDOR_ENV back, but only after the
+# check, because that starts programs too. It is an argument and not a variable,
+# since the user could have set a variable.
+_private_exec() {   # private-dir vendor|clean program [args]
+  local w=$1 d; shift
+  for d in "$w" "$w/home" "$w/tmp"; do
+    [[ $d == "$w" || -e $d ]] || mkdir -m 700 -- "$d"
+    if [[ $w != /var/lib/acronis-installer.* || -L $d || ! -d $d || $(stat -c '%u %a' -- "$d" 2>/dev/null) != '0 700' ]]; then
+      error "Not started: private folder $d is gone or has changed"; exit 126
+    fi
+  done
+  cd -- "$w" || exit 126
+  if [[ $1 == vendor ]]; then
+    (( ${#VENDOR_ENV[@]} )) && export -- "${VENDOR_ENV[@]}"
+    # not exported here: bash may open the file that TZ names (seen on EL)
+    [[ -n ${TZ+x} ]] && set -- "$1" "TZ=$TZ" "${@:2}"
+  fi
+  shift
+  exec env HOME="$w/home" TMPDIR="$w/tmp" \
+    PATH=$SYS_PATH "$@"
+}
+_vendor_exec() { _private_exec "${I_RUN%/*}" vendor "$I_RUN" "$@"; }
+
+# Copies a file into the output folder. The user controls that folder, so a
+# planted link, FIFO or hard link must never be followed or written to: the
+# copy is made under a new name and then renamed over the target. If the user
+# can write there, it is done with their rights, otherwise by root for them.
+# "root" = the copy stays root's (installers, see _trusted_copy).
+_publish() {   # source name [dir] [root]
+  local src=$1 name=$2 dir=${3:-$OUT_DIR} own=${4:-user} u=${SUDO_USER:-${USER:-root}}
+  (
+    cd -P -- "$dir" || exit 1
+    # still the real folder, of root or the user? "." cannot be swapped anymore
+    [[ $PWD == "$(readlink -f -- "$(dirname -- "$dir")")/$(basename -- "$dir")" ]] || exit 1
+    read -r o m < <(stat -c '%u %a' .)
+    [[ $o == 0 || $o == "$(_trust_uid)" ]] || exit 1
+    umask 022
+    if [[ $own == user && $(_trust_uid) != 0 ]] && runuser -u "$u" -- test -w .; then
+      exec runuser -u "$u" -- sh -c 'umask 022; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
+        cat > "$t" && chmod 644 "$t" && mv -fT -- "$t" "$1" && exit 0; rm -f -- "$t"; exit 1' _ "./$name" < "$src"
+    fi
+    # root may only chown where nobody else can touch the entries
+    [[ $own == root ]] || (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
+    t=$(mktemp -u ./.acronis-part.XXXXXX)
+    cp --remove-destination --no-preserve=mode,ownership -T -- "$src" "$t" \
+      && { [[ $own == root || $(_trust_uid) == 0 ]] || chown -h -- "$(_trust_uid):$(id -g -- "$u")" "$t"; } \
+      && mv -fT -- "$t" "./$name" && exit 0
+    rm -f -- "$t"; exit 1
+  ) </dev/null >/dev/null 2>&1 && return 0
+  warn "Could not copy $name to $dir"
+  return 1
+}
+
+# stdin -> stdout without tokens and passwords: the value in I_SECRET, what
+# follows a token / password name or option, an Authorization header, and
+# anything shaped like a registration token. Every other byte stays as it is.
+# Bash only: as an argument of sed the token would show up in ps.
+#   key="a b"  key: 'a b'  "key":"a \"b\""  --key a  key is a  <key>a</key>
+#   <x key="a"/>  <key value="a"/>  name="key" value="a"
+# Without quotes a value ends at the next space: nothing marks its real end.
+# The patterns get very slow on long lines. So a line over 4096 bytes with one
+# of the names in it is replaced as a whole, never printed in part.
+I_SECRET=''
+_redact() {
+  local LC_ALL=C l o x v w t nl=$'\n' big i m n eof=0
+  local q="\\\\?[\"']" s='[[:space:]]*' S='[[:space:]]+'
+  local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
+  local val="($q)?(${S}[A-Za-z_:.-]+=(\"[^\"]*\"|'[^']*'))*${S}[Vv][Aa][Ll][Uu][Ee]$s=$s"
+  local is="$S([Ii][Ss]|[Ww][Aa][Ss])$s:?$S((now|set|changed|reset)$S(to$S)?)?"
+  local auth="[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]($q)?${s}[:=]$s(($q)?([Bb]earer|BEARER|[Bb]asic|BASIC|[Nn]egotiate|NTLM|[Tt]oken|[Aa]pi[Kk]ey)$S)?"
+  local r1="--[A-Za-z-]*$key$S|$key(($q)?$s(:=|=>|=+|:)$s|$val|$is|($S([^<>]*[^/<>])?)?>)" r
+  # a quote only ends a value if something follows that can come after a value
+  local e="],;:.!?})>/&|<[:space:]\\"
+  local dq="^\"([^\"\\]|\\\\.|\"[^$e])*\"" sq="^'([^'\\]|\\\\.|'[^$e])*'"
+  local bare="^([^[:space:]\"'<]|[\"'][^$e]|<[^/[:space:]])+"
+  local r2='(^|[^-0-9A-Za-z])([0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4})($|[^-0-9A-Za-z])'
+  # after "key: " and "key is " these are a status, not a secret
+  local st=' a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
+  while (( ! eof )); do
+    IFS= read -r l || { eof=1 nl=''; [[ -n $l ]] || break; }
+    big=() i=-1 o=''
+    if (( ${#l} > 4096 )); then
+      # A long line is cut in pieces: working on one long string is slow. The whole
+      # line is read first, because old bash loses what follows a NUL byte.
+      while IFS= read -r -n 4096 v || [[ -n $v ]]; do big+=("$v"); done < <(printf '%s' "$l")
+      i=0 n=0 x='' w=''
+      for v in "${big[@]}"; do
+        x+=$v; n=$(( n + ${#v} ))
+        [[ $x == *[Tt][Oo][Kk][Ee][Nn]* || $x == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $x == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && w=y
+        x=${v: -16}
+      done
+      if [[ -n $w ]]; then
+        printf '[line of %d bytes removed: it may contain a token or password]%s' "$n" "$nl"; continue
+      fi
+      l=''
+    fi
+    [[ -n $I_SECRET ]] && l=${l//"$I_SECRET"/[removed]}
+    if [[ $l == *[Tt][Oo][Kk][Ee][Nn]* || $l == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]]; then
+      r=$r1; [[ $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && r+="|$auth"
+      while [[ $l =~ $r ]]; do
+        x=${BASH_REMATCH[0]}; v=''
+        # <key a="b" value="c">: the value is in the tag, not after it
+        [[ $x == *'>' && $x != *'=>' && $x =~ ^$key$val ]] && x=${BASH_REMATCH[0]}
+        t=${l%%"$x"*}; l=${l#*"$x"}; o+=$t$x
+        w=${l%%[[:space:]]*}
+        while [[ $w == *[].,\;:\!?\)] ]]; do w=${w%?}; done
+        if [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
+          t=${t##*<}
+          if [[ "$o" == *'<'* && $t != *[!A-Za-z0-9_.:-]* ]]; then
+            if [[ $l == '<![CDATA['* ]]; then v=${l%%']]>'*}
+            elif [[ $l == *'</'* ]]; then v=${l%%'</'*}
+            elif [[ $l =~ ^[^[:space:]\<]+[[:space:]]*$ ]]; then v=$l
+            fi
+          fi
+        elif [[ $l == '\"'* || $l == "\\'"* ]]; then   # JSON inside a string
+          w=${l:0:2}; o+=$w; l=${l:2}; v=${l%%"$w"*}
+        elif [[ ( $l == \"* && $l =~ $dq ) || ( $l == \'* && $l =~ $sq ) ]]; then
+          v=${BASH_REMATCH[0]}; o+=${v:0:1}; v=${v:1:${#v}-2}; l=${l:1}
+        elif [[ $l == [\"\']* ]]; then   # no end quote: the rest of the line
+          o+=${l:0:1}; l=${l:1}; v=$l
+        elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then :
+        elif [[ $l =~ ^[,\;]([[:space:]]|$) ]]; then :   # token=, next
+        elif [[ $x == *[\"\']*: && $w =~ ^(null|true|false)([],}]|$) ]]; then :
+        elif [[ $x == *: && $l =~ ^:[A-Za-z0-9_~:]+\( ]]; then :   # Token::parse()
+        elif [[ $x == *[\"\']* && $l == [\{\[]* ]]; then   # "key": {...}
+          t='}'; [[ $l == '['* ]] && t=']'
+          v=${l%%"$t"*}; [[ $v != "$l" ]] && v+=$t
+        elif [[ $x == *= && $t == *[\"\']* && ${t##*[\"\']} != *[!A-Za-z0-9_-]* ]]; then
+          w=${t%"${t##*[\"\']}"}; v=${l%%"${w: -1}"*}   # "key=a b"
+        elif [[ $l =~ $bare ]]; then v=${BASH_REMATCH[0]}
+        fi
+        [[ -n $v ]] && { o+='[removed]'; l=${l#"$v"}; }
+      done
+      l=$o$l
+    fi
+    while :; do
+      if (( i >= 0 )); then
+        # A long line goes in pieces. The end of a piece (o: its last characters)
+        # waits for the next one, so that no secret is cut in two.
+        o+=${big[i]}; i=$(( i + 1 ))
+        [[ -n $I_SECRET ]] && o=${o//"$I_SECRET"/[removed]}
+        if (( i == ${#big[@]} )); then l=$o i=-1
+        else
+          m=$(( ${#I_SECRET} > 16 ? ${#I_SECRET} : 16 )); (( ${#o} > m + 80 )) || continue
+          l=${o:0:${#o}-m}; x=${l: -80}; w=${x##*[!0-9A-Za-z-]}
+          [[ $w == "$x" ]] && w=${x: -15}   # inside a word that is too long for a token
+          o=$w${o: -m}; l=${l:0:${#l}-${#w}}
+        fi
+      fi
+      v=$o
+      if [[ $l == *[0-9A-Za-z]-????-* ]]; then
+        o=''
+        while [[ $l =~ $r2 ]]; do
+          x=${BASH_REMATCH[0]}; o+=${l%%"$x"*}${BASH_REMATCH[1]}'[removed]'; l=${BASH_REMATCH[3]}${l#*"$x"}
+        done
+        l=$o$l
+      fi
+      printf '%s' "$l"; o=$v
+      (( i < 0 )) && break
+    done
+    printf '%s' "$nl"
+  done
 }
 
 # Forget keys typed before a question, until none came for 0.2 s. That covers
@@ -742,18 +955,14 @@ _copy_intact() {
 #   always  needs a Yes whoever owns it
 # Returns 1 = refused (TRUST_WHY), 2 = the user did not say Yes.
 _trusted_copy() {   # file root|ask|always OUTVAR [allow_sticky]
-  local _src=$1 _who=$2 _var=$3 _dir _dst _sha _chk _u _m _s _free _need _ok=n
+  local _src=$1 _who=$2 _var=$3 _dir _dst _sha _chk _u _m _s _ok=n
   _trust_open "$_src" "${4:-0}" || return 1
   if [[ $TRUST_UID != 0 && $_who == root ]]; then
     exec 9<&-; _no "it belongs to $(_user_name "$TRUST_UID"), cli mode only runs files owned by root"; return 1
   fi
   [[ -n $TRUST_WARN ]] && warn "$TRUST_WARN"
-  _need=$(( TRUST_SIZE / 1024 + 102400 ))   # KB: file + 100 MB margin
-  _free=$(df -Pk /var/lib 2>/dev/null | awk 'NR==2 {print $4}')
-  if [[ ! $_free =~ ^[0-9]+$ ]] || (( _free < _need )); then
-    exec 9<&-
-    _no "not enough free space in /var/lib: $(( _need / 1024 )) MB needed, $(( ${_free:-0} / 1024 )) MB free"; return 1
-  fi
+  # the copy + what is unpacked from it
+  _room "$TRUST_SIZE" "$([[ $_who == always ]] && echo 100 || echo 256)" || { exec 9<&-; return 1; }
   ui_line "${DIM}calculating SHA-256 ...${RESET}"
   _sha=$(sha256sum < /proc/self/fd/9); _sha=${_sha%% *}
   [[ ${#_sha} == 64 ]] || { exec 9<&-; _no "its checksum cannot be calculated"; return 1; }
@@ -810,13 +1019,17 @@ step() {
 # 2.5.1: per-user output directory — all tool outputs land in the
 # real (sudo-invoking) user's ~/acronis-installer so they are visible
 # over SFTP without root. Falls back to /root when no SUDO_USER.
+# A new folder belongs to that user. An existing one is left as it is.
 out_dir() {
   local ru=${SUDO_USER:-${USER:-root}}   # 3.0.0: USER may be unset (set -u)
   local rh; rh=$(getent passwd "$ru" | cut -d: -f6)
   [[ -z $rh || $rh == /nonexistent ]] && rh=/root
   OUT_DIR="$rh/acronis-installer"
-  mkdir -p "$OUT_DIR"
-  chmod 755 "$OUT_DIR" 2>/dev/null || true
+  if [[ ! -e $OUT_DIR && ! -L $OUT_DIR ]]; then
+    # made with the user's rights: a chown by root could hit something else
+    { [[ $(_trust_uid) != 0 ]] && runuser -u "$ru" -- mkdir -m 755 -- "$OUT_DIR" </dev/null >/dev/null 2>&1; } \
+      || { mkdir -p "$OUT_DIR"; chmod 755 "$OUT_DIR" 2>/dev/null; }
+  fi
   echo "$OUT_DIR"
 }
 OUT_DIR=$(out_dir)
@@ -950,11 +1163,35 @@ show_main_menu() {
 }
 
 ##############  FETCH HELPER  ##################
-# wget with --no-check-certificate fallback (self-signed on some tenants)
+# The only way curl and wget are started. They run as root, but sudo -E and
+# plain su can keep HOME and the variables of the user, and a ~/.curlrc or
+# ~/.wgetrc can write any file. So: no config files, HOME of root, and only
+# the variables listed here. Proxies stay, many servers need them; the CA
+# certificates are always those of the system. So a proxy cannot fake what curl
+# downloads over https (.bin, CVT, acropsh). It can fake the version and file
+# lists: fetch_page retries without checking the certificate.
+# Never returns: call it in a subshell, then $! is curl or wget itself.
+_fetch() {   # curl|wget args
+  local p=$1 v; shift
+  for v in $(compgen -e); do
+    case $v in
+      PATH|LANG|LC_ALL|LC_CTYPE|http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY) ;;
+      *) export -n "${v?}";;
+    esac
+  done
+  export HOME=/root
+  [[ $p == curl ]] && exec curl -q "$@"   # -q only works as the first option
+  wget --no-config --version >/dev/null 2>&1 && exec wget --no-config "$@"
+  export WGETRC=/dev/null   # wget 1.14 (CentOS 7) has no --no-config
+  exec wget "$@"
+}
+# wget with --no-check-certificate fallback (self-signed on some tenants).
+# Known gap (H4): whoever controls the network or the proxy can then forge these
+# lists, for example to offer only an old version.
 fetch_page() {
   local url=$1 out
-  out=$(wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
-  out=$(wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
+  out=$(_fetch wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
+  out=$(_fetch wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
   return 1
 }
 # 3.0.0: file variant so the fetch can run under run_bg (spinner)
@@ -968,17 +1205,26 @@ _ui_progress() {   # pct [width]
   printf -v a '%*s' "$f" ''; printf -v b '%*s' "$(( w - f ))" ''
   printf '%s%s%s%s%s' "$CYAN" "${a// /$S_FULL}" "$GRAY" "${b// /$S_EMPTY}" "$RESET"
 }
+_remote_size() {   # url -> bytes, 0 = unknown
+  _fetch curl -sIL --max-time 20 "$1" 2>/dev/null \
+    | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r'
+}
+_cert_hint() {
+  error "The certificate of the server is not trusted, so nothing was downloaded"
+  ui_line "Private CA? Add it to the trust store of the system (update-ca-certificates or"
+  ui_line "update-ca-trust). CURL_CA_BUNDLE, SSL_CERT_FILE and ~/.curlrc are ignored."
+}
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
 # 3.0.0: Vite-style progress line  ◒  label  ████████░░░░  45%  120M / 260M  12s
 download() {
-  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0
-  expected=$(curl -sIL --max-time 20 "$url" 2>/dev/null \
-             | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r')
+  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0 cert='60|77'
+  expected=$(_remote_size "$url")
   if command -v curl >/dev/null 2>&1; then
-    curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
+    _fetch curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
   else
-    wget -q -O "$dest.tmp" "$url" & pid=$!
+    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!; cert=5
   fi
+  BG_PID=$pid
   t0=$SECONDS
   ui_bar
   ui_cursor_hide
@@ -996,7 +1242,7 @@ download() {
     fi
     sleep 0.25
   done
-  wait "$pid"; rc=$?
+  wait "$pid"; rc=$?; BG_PID=''
   (( UI_TTY )) && printf '\r\033[K'
   ui_cursor_show
   got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
@@ -1004,6 +1250,7 @@ download() {
     rm -f "$dest.tmp"
     printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
       "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
+    [[ "|$cert|" == *"|$rc|"* ]] && _cert_hint   # exit codes of curl / wget for it
     return 1
   fi
   mv -f "$dest.tmp" "$dest"
@@ -1023,8 +1270,8 @@ I_LOG='' I_BIN='' I_RUN='' I_PID='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' 
 REINSTALL=0
 UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 
-# I_BIN = the installer file the user sees. I_RUN = what is executed: the
-# private copy of a local file, or the download itself.
+# I_BIN = the installer file the user sees, never executed. I_RUN = what is
+# executed: the copy or the download in the private folder.
 drop_run_copy() { [[ -n $I_RUN && $I_RUN != "$I_BIN" ]] && _drop_private "${I_RUN%/*}" "$I_PID"; I_RUN=''; return 0; }
 
 log_msg() { [[ -n $I_LOG ]] && echo -e "[$(date '+%F %T')] $*" >> "$I_LOG"; return 0; }
@@ -1263,12 +1510,26 @@ install_prepare() {
     [[ $DL != https://${PORTAL_HOST}* ]] && \
       info "Make sure the token was issued by THIS portal's console — tokens do not transfer between portals."
 
-    # download (validated)
-    I_BIN=$I_TMP/$match
-    log_msg "Downloading $BASE_URL/$match -> $I_BIN"
-    if download "$BASE_URL/$match" "$I_BIN" "Downloading $match"; then
-      log_msg "Download completed ($(stat -c%s "$I_BIN") bytes)"
-      I_RUN=$I_BIN
+    # download (validated) straight into a private folder: that file is what
+    # gets executed. The output folder only gets a copy, for reuse.
+    local pd size name=${match##*/}
+    size=$(_remote_size "$BASE_URL/$match")
+    [[ $size =~ ^[1-9][0-9]*$ ]] || size=1300000000   # unknown: like the current agent
+    if ! _room "$size" 256 || ! _private_dir pd; then
+      error "Download not started: $TRUST_WHY"; log_msg "ERROR: download not started: $TRUST_WHY"; return 1
+    fi
+    I_RUN=$pd/$name
+    : > "$I_RUN"; chmod 700 "$I_RUN"
+    [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
+    log_msg "Downloading $BASE_URL/$match -> $I_RUN"
+    if download "$BASE_URL/$match" "$I_RUN" "Downloading $name"; then
+      chmod 700 "$I_RUN"
+      COPY_SIZE=$(stat -c%s "$I_RUN")
+      ui_line "${DIM}calculating SHA-256 ...${RESET}"
+      COPY_SHA=$(sha256sum < "$I_RUN"); COPY_SHA=${COPY_SHA%% *}
+      log_msg "Download completed ($COPY_SIZE bytes, SHA-256 $COPY_SHA)"
+      I_BIN=$I_TMP/$name
+      _publish "$I_RUN" "$name" "$I_TMP" root || log_msg "No copy of the installer in $I_TMP"
     else
       error "Download failed (network / 404 / size mismatch)"
       log_msg "Download failed"
@@ -1280,7 +1541,7 @@ install_prepare() {
   # kept config still holds the machine's registration.
   step "Registration token"
   if [[ $MODE == cli ]]; then
-    I_TOKEN=${ACRONIS_TOKEN:-}
+    I_TOKEN=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
     [[ -z $I_TOKEN ]] && { error "ACRONIS_TOKEN required in cli mode"; log_msg "ERROR: no token"; return 1; }
     info "Token: from ACRONIS_TOKEN (hidden)"
   elif (( REINSTALL )); then
@@ -1299,7 +1560,7 @@ install_prepare() {
   if [[ $MODE == manual ]]; then
     ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
   else
-    mapfile -t comps < <("$I_RUN" --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+    mapfile -t comps < <(_vendor_exec --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
   fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
@@ -1335,6 +1596,25 @@ install_prepare() {
   return 0
 }
 
+# After a run, for troubleshooting: what the vendor log got during this run
+# (last 10 MB) and small text files left in the private tmp. Copies without tokens, as data.
+VLOG=/var/log/trueimage-setup.log VLOG_POS=0
+_vlog_mark() { VLOG_POS=$(stat -c%s "$VLOG" 2>/dev/null) || VLOG_POS=0; }
+_save_run_files() {
+  local w=${I_RUN%/*} f n s c=0; s=$(hostname)-$(date +%F-%H%M%S)-$$
+  n=$(stat -c%s "$VLOG" 2>/dev/null) || n=0
+  (( n < VLOG_POS )) && VLOG_POS=0   # rotated
+  if (( n > VLOG_POS )); then
+    tail -c "+$((VLOG_POS + 1))" "$VLOG" | tail -c 10485760 | _redact > "$w/.out" && _publish "$w/.out" "trueimage-setup-$s.log"
+  fi
+  while IFS= read -r -d '' f; do
+    (( c++ < 20 )) || break   # not head -z: CentOS 7 does not have it
+    n=${f##*/}; _redact < "$f" > "$w/.out" && _publish "$w/.out" "installer-tmp-$s-${n//[^A-Za-z0-9._-]/_}"
+  done < <(find "$w/tmp" -xdev -type f -size -20480k \( -name '*.log' -o -name '*.txt' -o -name '*.xml' \) \
+             ! -iname '*token*' ! -iname '*optfile*' ! -iname '*passw*' ! -iname '*credential*' -print0 2>/dev/null)
+  rm -f -- "$w/.out"
+}
+
 install_run() {
   step "Install"
   export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=a
@@ -1345,7 +1625,7 @@ install_run() {
   # P1 (v2.6.0): token in a mode-600 options-file, never on the command line
   # (invisible in `ps`). Shredded after; registered for the EXIT trap so a
   # Ctrl-C mid-install does not leave it on disk. umask restored at once.
-  local OPTFILE="$I_TMP/.token-optfile" old_umask
+  local OPTFILE="${I_RUN%/*}/.token-optfile" old_umask
   if [[ -n $I_TOKEN || -n $I_RAIN ]]; then
     old_umask=$(umask)
     umask 077
@@ -1357,24 +1637,25 @@ install_run() {
     CLEANUP_FILES+=("$OPTFILE")
     args+=(--options-file="$OPTFILE")
   fi
+  I_SECRET=$I_TOKEN   # to keep it out of the logs
   I_TOKEN=''
 
-  # P3 (v2.6.0): installer temp files stay in our dir, not /var/tmp
-  local BIN_TMP="$I_TMP/installer-tmp"
-  mkdir -p "$BIN_TMP"
-  args+=(--tmp-dir="$BIN_TMP")
+  # P3 (v2.6.0): installer temp files stay in our dir, not /var/tmp. The
+  # packages in it are installed as root, so it is in the private folder.
+  args+=(--tmp-dir="${I_RUN%/*}/tmp")
   [[ -n $I_COMP_ARG ]] && args+=("$I_COMP_ARG")
   [[ -n $I_DBG_ARG ]]  && args+=("$I_DBG_ARG")
 
   local rc
+  _vlog_mark
   if [[ $MODE == manual ]]; then
     # 2.9.2: the installer's TUI wizard needs a REAL terminal (no pipe)
     info "Starting the Acronis setup wizard ..."
-    "$I_RUN" "${args[@]}"
+    ( _vendor_exec "${args[@]}" )
     rc=$?
   else
     info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    "$I_RUN" "${args[@]}" > >(tee -a "$I_LOG" | ui_pipe) 2>&1 &
+    _vendor_exec "${args[@]}" > >(_redact | tee -a "$I_LOG" | ui_pipe) 2>&1 &
     I_PID=$!
     local pid=$I_PID t0=$SECONDS last=$SECONDS el
     # poll every 1s, heartbeat line every 30s
@@ -1390,11 +1671,12 @@ install_run() {
     sleep 0.3   # let the output pipe drain before the verdict
   fi
   I_PID=''
-  drop_run_copy
-
   if [[ -f $OPTFILE ]]; then
     if command -v shred >/dev/null 2>&1; then shred -u "$OPTFILE" 2>/dev/null || rm -f "$OPTFILE"; else rm -f "$OPTFILE"; fi
   fi
+  _save_run_files
+  I_SECRET=''
+  drop_run_copy
 
   # 3.1.2: verification block + ONE final verdict as the last line
   local what=Install mms_up=0 ver
@@ -1405,7 +1687,6 @@ install_run() {
     ui_line "${RED}${S_CROSS}${RESET} installer exit code $rc"
     error "${BOLD}$what FAILED${RESET} (installer exit $rc) — see the output above"
     ui_line "${DIM}full log: $I_LOG${RESET}"
-    rm -rf "$BIN_TMP"
     return "$rc"
   fi
   log_msg "Installation completed successfully"
@@ -1426,18 +1707,21 @@ install_run() {
     ui_line "${YELLOW}${S_OFF}${RESET} agent version not readable"
   fi
 
-  # cleanup: delete only THIS installer + its tmp dir, never the folder
+  # cleanup: delete only THIS installer, never the folder
   # (it holds the install log + audit.log). cli: a downloaded .bin is
   # deleted unless ACRONIS_KEEP_BIN=1; a local ACRONIS_BIN is always kept.
   step "Cleanup"
   local del=n
-  if [[ $MODE == cli ]]; then
+  if [[ ! -e $I_BIN ]]; then
+    :   # the copy of a download could not be made
+  elif [[ $MODE == cli ]]; then
     (( I_FROM_LOCAL )) || [[ ${ACRONIS_KEEP_BIN:-0} == 1 ]] || del=y
   else
     ui_confirm del "Delete the installer file $(basename "$I_BIN")?" n
   fi
-  rm -rf "$BIN_TMP"
-  if [[ $del == y ]]; then
+  if [[ ! -e $I_BIN ]]; then
+    ui_line "${DIM}no installer file to clean up${RESET}"
+  elif [[ $del == y ]]; then
     rm -f "$I_BIN"
     ui_line "${GREEN}${S_CHECK}${RESET} installer deleted"
     log_msg "Installer deleted"
@@ -1582,6 +1866,15 @@ reinstall_agent() {
     error "The private copy of the installer is gone or has changed"
     warn "Reinstall stopped — the current agent was not touched. Run it again."
     audit "reinstall: aborted before uninstall (private copy gone or changed)"
+    pause
+    return 1
+  fi
+
+  if ! _room "$COPY_SIZE" 256 1; then
+    REINSTALL=0; I_TOKEN=''; drop_run_copy
+    error "Reinstall stopped: $TRUST_WHY"
+    warn "The current agent was not touched."
+    audit "reinstall: aborted before uninstall ($TRUST_WHY)"
     pause
     return 1
   fi
@@ -2155,6 +2448,7 @@ transfer_outputs() {
   (
     local helper path_ok fb
     local -a common=(-o StrictHostKeyChecking=accept-new -o ConnectTimeout=10) pre=(env)
+    [[ -n ${SSH_AUTH_SOCK:-} ]] && export SSH_AUTH_SOCK   # keys of the user's agent
     if [[ -n $pw ]]; then
       helper=$(mktemp)
       trap 'rm -f "$helper"' EXIT
@@ -2338,40 +2632,57 @@ run_backup_traffic_debug() {
 
 ##############  CVT TOOL  #####################
 run_cvt_tool() {
-  local output_file="$OUT_DIR/cvt_$(hostname)_$(date +%F).log"
+  local w rc
+  # CVT runs as root and reads the portal password: download, program, password
+  # pipe and output stay in a private folder, the output folder gets the log.
+  if ! _room 0 100 || ! _private_dir w; then error "CVT not started: $TRUST_WHY"; pause; return 1; fi
+  _run_cvt "$w"; rc=$?
+  _drop_private "$w"
+  pause
+  return "$rc"
+}
 
-  if ! download "https://dl.acronis.com/u/support/KB/Linux64.zip" "$OUT_DIR/Linux64.zip" "Downloading CVT"; then
+_run_cvt() {   # private folder
+  local w=$1 log; log="cvt_$(hostname)_$(date +%F).log"
+  local output_file="$w/cvt.log" exe="$w/cvt_tool/msp_port_checker_packed.exe"
+
+  if ! download "https://dl.acronis.com/u/support/KB/Linux64.zip" "$w/Linux64.zip" "Downloading CVT"; then
     error "CVT download failed (network?)"
-    pause
     return 1
   fi
-  check_and_install_unzip || { pause; return 1; }
-  rm -rf "$OUT_DIR/cvt_tool"
-  unzip -q -o "$OUT_DIR/Linux64.zip" -d "$OUT_DIR/cvt_tool" || { error "unzip failed"; pause; return 1; }
-  chmod +x "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe"
+  check_and_install_unzip || return 1
+  if ! unzip -tq "$w/Linux64.zip" >/dev/null 2>&1 || ! unzip -q -o "$w/Linux64.zip" -d "$w/cvt_tool"; then
+    error "unzip failed"; return 1
+  fi
+  [[ -f $exe && ! -L $exe ]] || { error "CVT not found in the downloaded ZIP"; return 1; }
+  chmod 700 "$exe"
+  [[ -x $exe ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
 
   info "Enter your ${BOLD}Acronis portal${RESET} credentials ($PORTAL_HOST)"
   local LOGIN PASSWORD
-  ui_text LOGIN "Portal login" "" 1 || { warn "Cancelled"; pause; return 1; }
+  ui_text LOGIN "Portal login" "" 1 || { warn "Cancelled"; return 1; }
   # 2.2.1: the packed CVT binary re-enables tty echo on its own prompt —
   # bash reads the password hidden and feeds it to CVT's stdin instead.
-  ui_password PASSWORD "Password" 1 "input hidden" || { warn "Cancelled"; pause; return 1; }
+  ui_password PASSWORD "Password" 1 "input hidden" || { warn "Cancelled"; return 1; }
 
   # 2.10.2: 2FA support — FIFO relay keeps stdin open: password first, then
   # live keystrokes (OTP) relayed until the binary exits. Writer reads
   # /dev/tty explicitly (background jobs get stdin=/dev/null).
   # Output is NOT piped through ui_pipe: its OTP prompt has no newline and
   # would stay invisible in a line-buffered filter.
-  ui_section "CVT output" "log: $output_file"
-  local fifo="$OUT_DIR/.cvt_in.$$"
-  rm -f "$fifo"; mkfifo -m 600 "$fifo"; CLEANUP_FILES+=("$fifo")
+  ui_section "CVT output" "log: $OUT_DIR/$log"
+  local fifo="$w/.cvt_in"
+  mkfifo -m 600 "$fifo" || { error "Cannot create the password pipe"; return 1; }
   { printf '%s\n' "$PASSWORD"; exec cat; } < /dev/tty > "$fifo" &
-  local writer_pid=$!
-  timeout 300 "$OUT_DIR/cvt_tool/msp_port_checker_packed.exe" -u="$LOGIN" -h="$PORTAL_HOST" < "$fifo" 2>&1 | tee "$output_file"
+  BG_PID=$!
+  ( _private_exec "$w" clean timeout 300 "$exe" -u="$LOGIN" -h="$PORTAL_HOST" ) < "$fifo" 2>&1 | tee "$output_file"
   local rc=${PIPESTATUS[0]}
-  kill "$writer_pid" 2>/dev/null
+  kill "$BG_PID" 2>/dev/null; BG_PID=''
   rm -f "$fifo"
+  I_SECRET=$PASSWORD
   unset PASSWORD
+  _redact < "$output_file" > "$w/.out" && _publish "$w/.out" "$log"
+  I_SECRET=''
 
   # 2.10.3: CVT exits non-zero (6) when 2FA is enabled and the machine has no
   # cloud auth certificate yet (KB 47678) — port checks still passed.
@@ -2389,35 +2700,38 @@ run_cvt_tool() {
   else
     error "${BOLD}CVT FAILED${RESET} (exit $rc) — see the output above"
   fi
-  ui_line "${DIM}log: $output_file${RESET}"
-  pause
+  ui_line "${DIM}log: $OUT_DIR/$log${RESET}"
   return "$rc"
 }
 
 ##############  ACROPSH  ######################
+_fetch_acropsh() {   # url user-agent cookiejar zip
+  local code rc
+  ( _fetch curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null )
+  code=$(_fetch curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w '%{http_code}' "$1&download=1" 2>/dev/null); rc=$?
+  [[ $rc == 60 || $rc == 77 ]] && return "$rc"   # certificate not trusted
+  [[ $rc == 0 && $code == 200 ]]
+}
 run_acropsh() {
   # Official source (KB 67276). SharePoint rejects anonymous direct downloads
   # with 401 unless the share page was visited first (session cookie).
   local acropsh_url='https://acronis.sharepoint.com/:u:/s/SupportShareExternal/SAT/EZdG6C6SzMZFiSbypQmTi6kB48MuOQxqfG8JoIvxw4dhnQ?e=zyelOA'
   local share_ua='Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0'
   local cookiejar; cookiejar=$(mktemp); CLEANUP_FILES+=("$cookiejar")
-  local zip_file="$OUT_DIR/acropsh_$(date +%s).zip"
-  local extract_dir="$OUT_DIR/acropsh_x_$(date +%s)"
-  local downloaded=1 code copy=''   # copy: checked private copy of a manual zip
+  local zip_file extract_dir w code   # w: private folder, its scripts run as root
 
   command -v python3 >/dev/null 2>&1 || { error "python3 not found — acropsh needs Python 3"; pause; return 1; }
+  if ! _room 0 100 || ! _private_dir w; then error "acropsh not started: $TRUST_WHY"; pause; return 1; fi
+  zip_file="$w/acropsh.zip"
 
   # 2.3.0: two-step download — visit page for cookie, then fetch with it
-  run_bg "Downloading acropsh" bash -c '
-    curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null
-    code=$(curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w "%{http_code}" "$1&download=1" 2>/dev/null || echo 000)
-    [ "$code" = 200 ]' _ "$acropsh_url" "$share_ua" "$cookiejar" "$zip_file"
+  run_bg "Downloading acropsh" _fetch_acropsh "$acropsh_url" "$share_ua" "$cookiejar" "$zip_file"
   code=$?
   rm -f "$cookiejar"
 
+  [[ $code == 60 || $code == 77 ]] && _cert_hint
   if [[ $code -ne 0 ]]; then
-    rm -f "$zip_file"
-    downloaded=0
+    _drop_private "$w"
     zip_file="$OUT_DIR/acropsh.zip"
     error "Download failed (SharePoint link requires auth / expired)"
     if [[ ! -e $zip_file && ! -L $zip_file ]]; then
@@ -2426,9 +2740,8 @@ run_acropsh() {
       pause; return 1
     fi
     # A manual zip is checked like a local installer and always needs a Yes.
-    # Its scripts run as root, so it is unpacked in a root-only folder.
     info "Found a manually saved $zip_file"
-    _trusted_copy "$zip_file" always copy; code=$?
+    _trusted_copy "$zip_file" always zip_file; code=$?
     if (( code == 2 )); then
       info "acropsh cancelled — nothing was run"; audit "acropsh: manual zip not confirmed"
       pause; return 1
@@ -2439,27 +2752,23 @@ run_acropsh() {
       audit "acropsh: refused $zip_file (${TRUST_WHY:-not checked})"
       pause; return 1
     fi
-    zip_file=$copy
-    extract_dir="${copy%/*}/x"
+    w=${zip_file%/*}
   fi
+  extract_dir="$w/x"
 
-  check_and_install_unzip || { [[ -n $copy ]] && _drop_private "${copy%/*}"; pause; return 1; }
+  check_and_install_unzip || { _drop_private "$w"; pause; return 1; }
   # 3.0.0: validate with unzip itself (`file` is missing on minimal images)
   if ! unzip -tq "$zip_file" >/dev/null 2>&1; then
     error "$(basename "$zip_file") is not a valid ZIP"
-    (( downloaded )) && rm -f "$zip_file"
-    [[ -n $copy ]] && _drop_private "${copy%/*}"
+    _drop_private "$w"
     pause
     return 1
   fi
 
-  rm -rf "$extract_dir"
-  mkdir -p "$extract_dir"
+  mkdir "$extract_dir"
   if ! unzip -q "$zip_file" -d "$extract_dir" 2>/dev/null; then
     error "Failed to extract ZIP"
-    (( downloaded )) && rm -f "$zip_file"
-    rm -rf "$extract_dir"
-    [[ -n $copy ]] && _drop_private "${copy%/*}"
+    _drop_private "$w"
     pause
     return 1
   fi
@@ -2472,39 +2781,28 @@ run_acropsh() {
     else
       error "Unexpected folder structure. Extract contents:"
       find "$extract_dir" -type f | head -10 | ui_pipe
-      rm -rf "$extract_dir"
-      [[ -n $copy ]] && _drop_private "${copy%/*}"
+      _drop_private "$w"
       pause
       return 1
     fi
   fi
 
   ui_section "acropsh output" "$target_dir"
-  # 2.5.3: TMPDIR=OUT_DIR so the HTML report is born inside ~/acronis-installer.
-  # 3.0.0: scoped to the python process + subshell cd (was a global export
-  # that redirected every later mktemp of the session)
-  local rc=1 started
-  started=$(date +%s)
-  if [[ -f "$target_dir/main.py" ]]; then
-    ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 main.py ); rc=$?
-  elif [[ -f "$target_dir/linuxAgentChecks.py" ]]; then
-    ( cd "$target_dir" && TMPDIR="$OUT_DIR" python3 linuxAgentChecks.py ); rc=$?
-  else
-    error "No main.py or linuxAgentChecks.py found"
+  # The report is written to TMPDIR = the private tmp, so it is always one of
+  # this run. The user gets a copy, 644 and theirs.
+  local rc=1 py=''
+  if [[ -f "$target_dir/main.py" ]]; then py=main.py
+  elif [[ -f "$target_dir/linuxAgentChecks.py" ]]; then py=linuxAgentChecks.py
+  else error "No main.py or linuxAgentChecks.py found"
+  fi
+  if [[ -n $py ]]; then
+    ( _private_exec "$w" clean bash -c 'cd -- "$1" && exec python3 "$2"' _ "$target_dir" "$py" ); rc=$?
   fi
 
-  # 2.3.1: report is created 600 root-owned (mkstemp) — make it readable
-  # 3.1.2: only a report created by THIS run counts (ls -t used to pick up
-  # an older report and present it as the result of this run)
-  local report="" moved="" f
-  for f in $(ls -t "$OUT_DIR"/*-service_summary.html 2>/dev/null); do
-    (( $(stat -c%Y "$f" 2>/dev/null || echo 0) >= started - 1 )) && { report=$f; break; }
-  done
-  if [[ -n $report ]]; then
-    local ru=${SUDO_USER:-${USER:-root}}
-    moved="$report"
-    chmod 644 "$moved"
-    getent passwd "$ru" >/dev/null 2>&1 && chown "$ru:" "$moved" 2>/dev/null
+  local report="" moved=""
+  report=$(find "$w/tmp" -maxdepth 1 -type f -name '*-service_summary.html' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)
+  if [[ -n $report ]] && _publish "$report" "${report##*/}"; then
+    moved="$OUT_DIR/${report##*/}"
     audit "acropsh report: $moved"
   fi
 
@@ -2518,11 +2816,8 @@ run_acropsh() {
     error "${BOLD}acropsh FAILED${RESET} (exit $rc)${moved:+ — partial report: $moved}"
   fi
 
-  # 3.0.0: keep a manually provided acropsh.zip — it used to be deleted
-  # after every run, forcing a new browser download each time
-  (( downloaded )) && rm -f "$zip_file"
-  rm -rf "$extract_dir"
-  [[ -n $copy ]] && _drop_private "${copy%/*}"
+  # a manually provided acropsh.zip is kept, only its private copy goes
+  _drop_private "$w"
   pause
   return "$rc"
 }
@@ -2841,7 +3136,7 @@ cleanup() {
   # options-file from an interrupted install and acropsh_x_* folders behind.
   local -a junk=() bins=() toks=() all=()
   local f sz total=0 bin_total=0 ans del_bins=0 freed=0 tok_done=0
-  local pat='-name cvt_*.log -o -name acropsh_*.log -o -name acropsh_*.zip -o -name acropsh.zip -o -name backup_traffic_*.log -o -name Linux64.zip'
+  local pat='-name cvt_*.log -o -name acropsh_*.log -o -name acropsh_*.zip -o -name acropsh.zip -o -name backup_traffic_*.log -o -name Linux64.zip -o -name installer-tmp-*'
 
   # 1. tool leftovers: ~/acronis-installer (files + temp folders), and the
   #    legacy /tmp locations of older versions (files only, narrow names)
@@ -2850,7 +3145,7 @@ cleanup() {
       find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) 2>/dev/null
       find /tmp -maxdepth 1 -type f \( $pat \) 2>/dev/null
       find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) 2>/dev/null
-      find "$OUT_DIR" -maxdepth 1 -name '.cvt_in.*' 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 \( -name '.cvt_in.*' -o -name '.acronis-part.*' \) 2>/dev/null
       # private copies left by kill -9: older than an hour, not in use, and
       # the session that made them (PID in the name) is gone
       find /var/lib -maxdepth 1 -type d -name 'acronis-installer.*.??????' -mmin +60 2>/dev/null \
@@ -2866,7 +3161,14 @@ cleanup() {
   # 0. a registration-token options-file left by an interrupted install
   #    (normally shredded at the end of the install or by the EXIT trap) is
   #    a secret on disk: always shredded, no question asked.
-  mapfile -t toks < <(find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null | sort -u)
+  #    Also in private folders, at any age, but never of a live session.
+  mapfile -t toks < <(
+    { find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null
+      find /var/lib -maxdepth 2 -type f -path '/var/lib/acronis-installer.*.??????/.token-optfile' 2>/dev/null \
+        | while IFS= read -r f; do
+            p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\n' "$f"
+          done
+    } | sort -u)
 
   _cl_size() { du -sb "$1" 2>/dev/null | awk '{print $1}' || du -sk "$1" 2>/dev/null | awk '{print $1 * 1024}'; }
 
@@ -2942,6 +3244,7 @@ cleanup() {
 
 ##############  UNZIP HELPER  #################
 check_and_install_unzip() {
+  local PATH=$SYS_PATH
   command -v unzip >/dev/null 2>&1 && return 0
   warn "unzip not found — installing ..."
   if   command -v apt-get >/dev/null 2>&1; then run_bg "Installing unzip (apt)" bash -c 'apt-get update -qq && apt-get install -y -qq unzip >/dev/null 2>&1'
@@ -2970,7 +3273,10 @@ manual_install() {
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
     audit "manual mode: direct .bin $BIN_HINT"
-    "$I_RUN"; rc=$?
+    I_SECRET=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
+    _vlog_mark
+    ( _vendor_exec ); rc=$?
+    _save_run_files
     drop_run_copy
     return "$rc"
   fi
