@@ -231,6 +231,13 @@ readonly VERSION="3.4.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
 
 
 set -uo pipefail
+# With sudo -E and plain su, bash itself acts on these variables of the user, as
+# root. They go first: on EL, an export or export -n of HISTFILESIZE makes bash
+# cut the file that HISTFILE names, and one of EXECIGNORE or GLOBSORT turns it on.
+# TMOUT ends every read, FUNCNEST stops functions, BASH_COMPAT changes [[ =~ ]].
+# unset is safe for all of them. The Acronis installer does not get them back.
+unset HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT \
+  TMOUT FUNCNEST BASH_COMPAT EXECIGNORE GLOBSORT
 # The token stays a variable of this script, but no program started from here
 # inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
 export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
