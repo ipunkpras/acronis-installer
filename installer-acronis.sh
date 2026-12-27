@@ -235,9 +235,11 @@ set -uo pipefail
 # root. They go first: on EL, an export or export -n of HISTFILESIZE makes bash
 # cut the file that HISTFILE names, and one of EXECIGNORE or GLOBSORT turns it on.
 # TMOUT ends every read, FUNCNEST stops functions, BASH_COMPAT changes [[ =~ ]].
+# PIPESTATUS from the environment stays as it is and hides the real exit codes;
+# (( )) and -eq then run a command that is in it.
 # unset is safe for all of them. The Acronis installer does not get them back.
 unset HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT \
-  TMOUT FUNCNEST BASH_COMPAT EXECIGNORE GLOBSORT
+  TMOUT FUNCNEST BASH_COMPAT EXECIGNORE GLOBSORT PIPESTATUS
 # The token stays a variable of this script, but no program started from here
 # inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
 export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
@@ -263,6 +265,7 @@ for _v in $(compgen -e); do
     PATH|HOME|TERM|LANG|LC_*|_|\
     http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY|HTTP_PROXY) ;;
     TZ) export -n TZ;;   # back for the vendor in _private_exec
+    EUID|UID) export -n "${_v?}";;   # readonly, so unset fails; bash keeps the user's text in them
     *) export -n "${_v?}"; VENDOR_ENV+=("$_v");;
   esac
 done
@@ -299,7 +302,8 @@ UPDATED="Dec 2026"   # 2.9.4: month/year of the last tool update
 ##############  PRE-CHECK  ####################
 # 3.0.0: moved up — previously out_dir + audit ran first and spat mkdir /
 # permission errors at non-root users before this message appeared.
-[[ $EUID -ne 0 ]] && { echo "Please run as root:  sudo $0"; exit 1; }
+# Not $EUID: bash takes it from the environment, and -ne would run a command in it.
+[[ $(PATH=$SYS_PATH id -u) == 0 ]] || { echo "Please run as root:  sudo $0"; exit 1; }
 
 ##############  UI KIT (clack-style)  ##########
 # 3.0.0: one small prompt library — every screen of the tool is drawn with
