@@ -1519,6 +1519,57 @@ UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 # executed: the copy or the download in the private folder.
 drop_run_copy() { [[ -n $I_RUN && $I_RUN != "$I_BIN" ]] && _drop_private "${I_RUN%/*}" "$I_PID"; I_RUN=''; return 0; }
 
+# Is this an Acronis installer for Linux, and all of it? Checked on the private
+# copy, before the first start and before a reinstall removes anything. The .bin
+# is not an ELF file but a shell script of one block (BS bytes) with the program
+# (ELF) behind it, and then the packages:
+#   #!/bin/bash              let INSTALLER_SIZE=<bytes of the program>
+#   let BS=4096              let INSTALLER_DATA_SIZE=<bytes of the packages>
+#   INSTALLER_MD5="..."      MPLATFORM="x86_64"
+# The script itself only logs a wrong MD5 and goes on. This finds a web page, a
+# cut or damaged file and the wrong CPU. It does not prove who made the file.
+# INSTALLER_DATA_MD5 is not used: which bytes it covers is not known.
+_magic() { od -An -tx1 -N4 | tr -d ' \n'; }   # 7f454c46 = ELF
+_installer_ok() {   # file
+  local LC_ALL=C f=$1 h l size inst='' data='' bs='' md5='' plat='' need sum
+  size=$(stat -c%s -- "$f" 2>/dev/null) || { _no "it cannot be read"; return 1; }
+  (( size > 0 )) || { _no "the file is empty"; return 1; }
+  (( size >= 1048576 )) || { _no "it is too small for an installer ($size bytes)"; return 1; }
+  [[ $(head -c 2 -- "$f" | od -An -tx1 | tr -d ' \n') == 2321 ]] \
+    || { _no "it is not an Acronis installer for Linux (wrong file type)"; return 1; }
+  h=$(head -c 4096 -- "$f" | tr -d '\0')
+  while IFS= read -r l; do
+    if   [[ -z $inst && $l =~ ^(let\ )?INSTALLER_SIZE=([1-9][0-9]{0,11})$ ]];      then inst=${BASH_REMATCH[2]}
+    elif [[ -z $data && $l =~ ^(let\ )?INSTALLER_DATA_SIZE=([0-9]{1,12})$ ]];      then data=$(( 10#${BASH_REMATCH[2]} ))
+    elif [[ -z $bs && $l =~ ^(let\ )?BS=([1-9][0-9]{2,6})$ ]];                     then bs=${BASH_REMATCH[2]}
+    elif [[ -z $md5 && $l =~ ^INSTALLER_MD5=\"?([0-9a-f]{32})\"?$ ]];              then md5=${BASH_REMATCH[1]}
+    elif [[ -z $plat && $l =~ ^MPLATFORM=\"?([A-Za-z0-9_]+)\"?$ ]];                then plat=${BASH_REMATCH[1]}
+    fi
+  done <<< "$h"
+  [[ -n $inst && -n $data && -n $bs ]] \
+    || { _no "it is not an Acronis installer for Linux (unknown format)"; return 1; }
+  need=$(( bs + (inst + bs - 1) / bs * bs + data ))   # the real file is a few KB longer
+  (( size >= need )) || { _no "it is not complete: $size of at least $need bytes"; return 1; }
+  [[ $(tail -c "+$((bs + 1))" -- "$f" 2>/dev/null | _magic) == 7f454c46 ]] \
+    || { _no "it is damaged (no program inside)"; return 1; }
+  # the same comparison as in the script, which would end the install with it
+  if [[ -n $plat && $h == *"X\"\$MPLATFORM\" != X\"\$PLATFORM\""* && $plat != "$(uname -m)" ]]; then
+    _no "it is for $plat, this machine is $(uname -m)"; return 1
+  fi
+  if [[ -n $md5 ]]; then
+    sum=$(tail -c "+$((bs + 1))" -- "$f" 2>/dev/null | head -c "$inst" | md5sum 2>/dev/null); sum=${sum%% *}
+    # no result: md5sum may be blocked (FIPS)
+    [[ ${#sum} != 32 || $sum == "$md5" ]] || { _no "it is damaged (wrong MD5 of the program inside)"; return 1; }
+  fi
+  return 0
+}
+_bin_refused() {   # name
+  error "Not a usable installer: $1"
+  ui_line "reason: $TRUST_WHY"
+  log_msg "ERROR: installer refused: $TRUST_WHY"
+  audit "install: refused $1 ($TRUST_WHY)"
+}
+
 # The install log is written to I_LOG_ROOT in /var/log, which only root can read.
 # I_LOG in the output folder is the copy for the user: _sync_log adds what is new.
 _sync_log() {
@@ -1643,6 +1694,7 @@ install_prepare() {
       return 1
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
+    _installer_ok "$I_RUN" || { _bin_refused "$I_BIN"; return 1; }
     success "Using local installer: $(basename "$I_BIN") ${DIM}($(_ui_human "$(stat -c%s "$I_BIN")"))${RESET}"
     log_msg "Installer: local $I_BIN"
     audit "install: local installer $I_BIN"
@@ -1787,6 +1839,7 @@ install_prepare() {
       ui_line "${DIM}calculating SHA-256 ...${RESET}"
       COPY_SHA=$(sha256sum < "$I_RUN"); COPY_SHA=${COPY_SHA%% *}
       log_msg "Download completed ($COPY_SIZE bytes, SHA-256 $COPY_SHA)"
+      _installer_ok "$I_RUN" || { _bin_refused "$name"; return 1; }
       I_BIN=$OUT_DIR/$name
       _publish "$I_RUN" "$name" "$OUT_DIR" root || log_msg "No copy of the installer in $OUT_DIR"
     else
@@ -1845,6 +1898,13 @@ install_prepare() {
     log_msg "Component: ${I_COMP_ARG:-standard}"
   elif [[ $MODE != manual ]]; then
     ui_line "${DIM}components-list unavailable — standard agent install${RESET}"
+    if (( REINSTALL )); then
+      # the first real start of the new installer gave nothing: maybe it cannot run here
+      local go
+      warn "The new installer did not answer a test start. It may not run on this machine."
+      ui_confirm go "Remove the current agent and try anyway?" n
+      [[ $go == y ]] || { warn "Reinstall cancelled"; return 1; }
+    fi
   fi
 
   # P3: optional verbose debug log (cli: ACRONIS_DEBUG=1)
@@ -3598,6 +3658,7 @@ manual_install() {
       return 1
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
+    _installer_ok "$I_RUN" || { _bin_refused "$BIN_HINT"; drop_run_copy; return 1; }
     audit "manual mode: direct .bin $BIN_HINT"
     I_SECRET=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
     _vlog_mark

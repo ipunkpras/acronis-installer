@@ -114,6 +114,7 @@ Want to keep config & registration? Use **Reinstall agent** instead.
 ### Reinstall agent `(e)`
 For a broken or outdated agent that should stay registered in the portal. One **Yes/No** confirmation, then:
 1. The new installer is prepared **first** — same "Installer source" step as Install (local file or download), component and debug choice. The registration token is **optional** (Enter = keep the existing registration).
+   It is checked (format, completeness, CPU) and test-started before anything is removed.
 2. Only then the agent is removed with `--no-purge` — `/opt/acronis` config, logs and portal registration stay on disk.
 3. The agent is installed again.
 
@@ -349,8 +350,10 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **Ctrl-C during an install (H6)**: Ctrl-C, `kill` or a lost SSH session ended the tool, but the Acronis installer went on unseen as root. Now the tool stops it with everything it started, waits until all of it has ended (up to 60 s, then it is killed), saves the logs, and removes the private folder with the token file. The same goes for the uninstaller, `RegisterAgent`, *Collect sysinfo* and downloads.
   * **An interrupted install is not undone.** Packages can be half installed (`dpkg --configure -a` or `rpm -Va` help to check), and an interrupted reinstall can leave the machine without an agent; the tool says so. Run it again to finish. Over SSH, start the tool in `tmux` or `screen`: a lost session used to let the install finish, now it stops it.
   * `kill -9` on the tool cannot be caught: the installer then goes on, as before. A signal during acropsh or the CVT port checker takes effect when that program ends (CVT: at most 5 minutes).
+* **Installer checked before use (H7)**: whatever the portal sent was run as root, even a web page, and *Reinstall* removed the working agent before the new installer had shown that it is usable. Now the private copy of every installer (download, local file, `ACRONIS_BIN`, also in `manual` mode) is checked before its first start: not empty, the file format of the Acronis Linux installer, complete according to the sizes it states itself, a Linux program inside with the MD5 that the file states, and made for this CPU. A file that fails is not run and not kept, and on *Reinstall* the current agent stays. *Reinstall* also asks (default No) before it removes the agent if the new installer does not answer a test start.
+  * The format was taken from the current agent (26.11, x86_64). If another version is built differently, the tool refuses it, says why and changes nothing. In that case run that `.bin` by hand, and please report it.
 
-**How far a download can be trusted:** the tool proves that the installer came unchanged from the portal, because the certificate is checked and the size is compared. It does not prove that Acronis made the file. We found no checksum or signature that Acronis publishes for the Linux `.bin`, and a checksum on the portal itself would come from the same server, so the tool does not pretend to check one. Whoever controls the portal, or a CA in your system's trust store, could still deliver a changed installer. The SHA-256 of every downloaded installer is in the install log, so you can compare it between machines or ask Acronis support.
+**How far a download can be trusted:** the tool proves that the installer came unchanged from the portal, because the certificate is checked, and that it is complete. It does not prove that Acronis made the file. We found no checksum or signature that Acronis publishes for the Linux `.bin`, and a checksum on the portal itself would come from the same server, so the tool does not pretend to check one. Whoever controls the portal, or a CA in your system's trust store, could still deliver a changed installer. The SHA-256 of every downloaded installer is in the install log, so you can compare it between machines or ask Acronis support.
 
 </details>
 
