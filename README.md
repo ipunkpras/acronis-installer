@@ -332,6 +332,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
   * The install log is written to `/var/log/acronis-install-<host>-<date>-<PID>.log` (readable by root only) and copied to `~/acronis-installer/` as it grows, about every 30 s while the installer runs. If you stop the tool while the installer goes on, only the file in `/var/log` gets the rest.
   * The log of *Backup traffic debug* appears in the folder when you stop the monitor, also with Ctrl-C.
   * If `~/acronis-installer` is a symlink, or a group or others can write to a folder that belongs to root, nothing is written there; the logs in `/var/log` are complete.
+* **Clean artifacts, swapped files (N8-1)**: a leftover token file in `~/acronis-installer/` that was replaced by a symlink at the right moment made root overwrite and empty the file behind the link, for example `/etc/shadow`, even with plain `sudo`. The tool now overwrites only the opened file after checking it (regular, one link, owned by root or you) and just removes anything else, with a message. A line break in a file name could also make root delete a file or folder of the same name in the folder you started the tool from; names are now kept whole. Items in the output folder are deleted inside the real folder, so swapping the folder for a link does not help either.
 * Without a terminal, only `y` or `yes` now counts as Yes.
 
 **Known, not yet fixed (tracked separately):**

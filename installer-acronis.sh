@@ -3230,6 +3230,35 @@ show_help() {
 }
 
 ##############  CLEANUP  ######################
+# Overwrites and removes a leftover token file. shred follows links, and the
+# name can be swapped after find saw it. So shred gets the open file that
+# _trust_open checked (regular, one link, of root or the user), never the name.
+# Anything else is only unlinked. rm does not follow a link.
+_shred_token() {   # file
+  local rc=1
+  TRUST_WHY=''
+  if command -v shred >/dev/null 2>&1 && _trust_open "$1"; then
+    shred /proc/self/fd/9 2>/dev/null; rc=$?
+    exec 9<&-
+  fi
+  _rm_item "$1" && return "$rc"
+}
+# Removes one item. In the output folder relative to the real, checked folder:
+# the folder itself could have been swapped for a link to another one.
+_rm_item() {   # path
+  if [[ $1 == "$OUT_DIR"/* && ${1#"$OUT_DIR"/} != */* ]]; then
+    ( _enter "$OUT_DIR" && rm -rf -- "./${1##*/}" ) 2>/dev/null
+  else
+    rm -rf -- "$1" 2>/dev/null
+  fi
+}
+_show_path() { local f=${1/#$HOME/\~}; [[ $f == *[[:cntrl:]]* ]] && f=$(printf '%q' "$f"); printf '%s' "$f"; }
+# NUL-separated stdin -> array. mapfile -d is missing in bash 4.2.
+_read0() {   # ARRAY
+  local _l _n=0
+  while IFS= read -r -d '' _l; do printf -v "$1[$_n]" '%s' "$_l"; _n=$(( _n + 1 )); done
+}
+
 cleanup() {
   # 3.2.1: preview + confirm. Before, it deleted at once — including the
   # installer .bin the user chose to KEEP (breaks the local-installer reuse
@@ -3242,42 +3271,52 @@ cleanup() {
 
   # 1. tool leftovers: ~/acronis-installer (files + temp folders), and the
   #    legacy /tmp locations of older versions (files only, narrow names)
-  mapfile -t junk < <(
+  #    NUL-separated: a line break in a name would add an item of its own,
+  #    which root would remove in the current folder.
+  _read0 junk < <(
     { set -f
-      find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) 2>/dev/null
-      find /tmp -maxdepth 1 -type f \( $pat \) 2>/dev/null
-      find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) 2>/dev/null
-      find "$OUT_DIR" -maxdepth 1 \( -name '.cvt_in.*' -o -name '.acronis-part.*' \) 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) -print0 2>/dev/null
+      find /tmp -maxdepth 1 -type f \( $pat \) -print0 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) -print0 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 \( -name '.cvt_in.*' -o -name '.acronis-part.*' \) -print0 2>/dev/null
       # private copies left by kill -9: older than an hour, not in use, and
       # the session that made them (PID in the name) is gone
       find /var/lib -maxdepth 1 -type d -name 'acronis-installer.*.??????' -mmin +60 2>/dev/null \
         | while IFS= read -r f; do
-            p=${f%.*}; _alive "${p##*.}" || _private_busy "$f" || printf '%s\n' "$f"
+            p=${f%.*}; _alive "${p##*.}" || _private_busy "$f" || printf '%s\0' "$f"
           done
-    } | sort -u)
+    } | sort -zu)
   # 2. installer files — kept on purpose for reuse, so asked separately.
   #    /tmp is included because 2.x downloaded there; default answer is No,
   #    so a file the user put there is never deleted without a Yes.
-  mapfile -t bins < <(find "$OUT_DIR" /tmp -maxdepth 1 -type f -name 'CyberProtect_AgentFor*.bin' 2>/dev/null | sort -u)
+  _read0 bins < <(find "$OUT_DIR" /tmp -maxdepth 1 -type f -name 'CyberProtect_AgentFor*.bin' -print0 2>/dev/null | sort -zu)
 
   # 0. a registration-token options-file left by an interrupted install
   #    (normally shredded at the end of the install or by the EXIT trap) is
   #    a secret on disk: always shredded, no question asked.
   #    Also in private folders, at any age, but never of a live session.
-  mapfile -t toks < <(
-    { find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null
+  _read0 toks < <(
+    { find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' -print0 2>/dev/null
       find /var/lib -maxdepth 2 -type f -path '/var/lib/acronis-installer.*.??????/.token-optfile' 2>/dev/null \
         | while IFS= read -r f; do
-            p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\n' "$f"
+            p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\0' "$f"
           done
-    } | sort -u)
+    } | sort -zu)
 
-  _cl_size() { du -sb "$1" 2>/dev/null | awk '{print $1}' || du -sk "$1" 2>/dev/null | awk '{print $1 * 1024}'; }
+  # Only ever a number: du also prints the name, and what comes after a line
+  # break in it would be calculated, so a command in it would run.
+  _cl_size() {
+    local n
+    n=$(du -sb -- "$1" 2>/dev/null | awk 'NR == 1 {print $1}')
+    [[ $n =~ ^[0-9]+$ ]] || n=$(du -sk -- "$1" 2>/dev/null | awk 'NR == 1 {print $1 * 1024}')
+    [[ $n =~ ^[0-9]+$ ]] && echo "$n" || echo 0
+  }
 
   ui_section "Clean artifacts" "~/acronis-installer + legacy /tmp"
   for f in ${toks[@]+"${toks[@]}"}; do
-    if command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"; else rm -f "$f"; fi
-    [[ -e $f ]] || tok_done=$((tok_done + 1))
+    if _shred_token "$f"; then tok_done=$((tok_done + 1))
+    elif [[ -e $f || -L $f ]]; then warn "Could not remove $(_show_path "$f")"
+    else warn "Removed without overwriting it: $(_show_path "$f")${TRUST_WHY:+ ($TRUST_WHY)}"; fi
   done
   (( tok_done )) && ui_line "${YELLOW}${S_WARN}${RESET} shredded $tok_done leftover registration-token file(s) from an interrupted install"
   if (( ${#junk[@]} == 0 && ${#bins[@]} == 0 )); then
@@ -3292,7 +3331,7 @@ cleanup() {
     ui_line "${BOLD}Leftovers${RESET} ${DIM}(logs, downloads, temp folders)${RESET}"
     for f in "${junk[@]}"; do
       sz=$(_cl_size "$f"); total=$((total + ${sz:-0}))
-      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  ${f/#$HOME/\~}$([[ -d $f ]] && echo /)"
+      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  $(_show_path "$f")$([[ -d $f ]] && echo /)"
     done
     ui_line "  ${DIM}$(printf '%8s' "$(_ui_human "$total")")  total, ${#junk[@]} item(s)${RESET}"
   fi
@@ -3300,7 +3339,7 @@ cleanup() {
     ui_line "${BOLD}Installer files${RESET} ${DIM}(kept for reuse by Install / Reinstall)${RESET}"
     for f in "${bins[@]}"; do
       sz=$(_cl_size "$f"); bin_total=$((bin_total + ${sz:-0}))
-      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  ${f/#$HOME/\~}"
+      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  $(_show_path "$f")"
     done
   fi
 
@@ -3325,11 +3364,11 @@ cleanup() {
   local ok=0 failed=0
   for f in "${all[@]}"; do
     sz=$(_cl_size "$f")
-    rm -rf -- "$f" 2>/dev/null
+    _rm_item "$f"
     if [[ -e $f || -p $f ]]; then
-      failed=$((failed + 1)); ui_line "${RED}${S_CROSS}${RESET} could not remove ${f/#$HOME/\~}"
+      failed=$((failed + 1)); ui_line "${RED}${S_CROSS}${RESET} could not remove $(_show_path "$f")"
     else
-      ok=$((ok + 1)); freed=$((freed + ${sz:-0})); ui_line "${DIM}${S_CHECK} removed ${f/#$HOME/\~}${RESET}"
+      ok=$((ok + 1)); freed=$((freed + ${sz:-0})); ui_line "${DIM}${S_CHECK} removed $(_show_path "$f")${RESET}"
     fi
   done
   (( ${#bins[@]} && ! del_bins )) && ui_line "${DIM}installer kept: ${#bins[@]} file(s)${RESET}"
