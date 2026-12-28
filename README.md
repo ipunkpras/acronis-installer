@@ -88,7 +88,7 @@ Every option is reached with the arrow keys + Enter, or directly with its shortc
 
 **Which local files are accepted** (also for `ACRONIS_BIN`): the tool trusts root and the user who ran `sudo` or plain `su`, nobody else.
 * Owned by root: accepted. Put it there with `sudo cp` **under a new name**: copying over an existing file keeps its old owner. Or run `sudo chown root <file>`.
-* Owned by you, the user who ran `sudo` or `su`: never preselected. You see its name, owner, size and SHA-256 and must answer Yes (default No). In `cli` mode it is refused.
+* Owned by you, the user who ran `sudo` or `su`: never preselected. You see its name, owner, size and SHA-256 and must type `yes` (anything else means No). In `cli` mode it is refused.
 * Refused: files of other users, symlinks, extra hard links, files that a group or others can write to, and folders that are symlinks, world-writable or owned by another user. A group-writable folder only gives a warning. `ACRONIS_BIN` may point to a root-owned file in `/tmp`.
 
 **With `su`:** plain `su` keeps your user name, so the tool uses `~/acronis-installer` in *your* home and the rules above apply to you, as with `sudo`. `su -` is a full root login: the tool uses `/root/acronis-installer`, and only files and folders of root are accepted.
@@ -137,7 +137,7 @@ Agent version, registered agents with versions, feature directories under `/usr/
 
 ### acropsh health check `(a)`
 Downloads and runs the official Acronis Linux agent health check (`main.py` / `linuxAgentChecks.py`). The download is unpacked and run **inside a private `/var/lib/acronis-installer.*` folder** (root-owned, `0700`), never from the user workspace, so its scripts cannot be swapped before root runs them. The HTML report is then copied to `~/acronis-installer/` (chmod 644, owned by you). If the SharePoint link fails, download the zip in a browser, copy it with
-`sudo cp <zip> ~/acronis-installer/acropsh.zip` (remove an old `acropsh.zip` first) and rerun. It is checked like a local installer (see *Which local files are accepted*), always needs a Yes (default No), and its verified copy runs in the same private folder. `/tmp/acropsh.zip` is no longer used. The manual zip is kept for later runs. Needs `python3`.
+`sudo cp <zip> ~/acronis-installer/acropsh.zip` (remove an old `acropsh.zip` first) and rerun. It is checked like a local installer (see *Which local files are accepted*), always needs a typed `yes`, and its verified copy runs in the same private folder. `/tmp/acropsh.zip` is no longer used. The manual zip is kept for later runs. Needs `python3`.
 
 ### CVT port checker `(c)`
 Downloads and runs the **MSP Port Checker** to verify every required port to `cloudbackup.datacomm.co.id`. The download, the program, the password pipe and the raw output all stay **inside a private `/var/lib/acronis-installer.*` folder** (root-owned, `0700`); the program is never run from the user workspace.
@@ -339,6 +339,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **File modes (L-4)**: under plain `su` with a `umask` of `0`, the logs in `/var/log` and `~/acronis-installer/` could be changed by every local user. The tool now always uses `umask 022`, also for the Acronis installer, and no longer takes over yours. Logs made earlier keep their mode: `sudo chmod go-w /var/log/acronis-*.log`.
 * **Proxy variables (L-2)**: a value such as `http_proxy=pac+file:///...` or `wpad:` made root's `zypper` on Leap 16.0 load and run a proxy script that the user names. Proxy variables now only count if they are `http://`, `https://` or `socks…://` addresses, or just `host:port`. Any other value is dropped with a message, also for the Acronis installer.
 * **`TMP_DIR` (N8-2)**: this undocumented variable let your user choose a path at which root made a folder, for example `/etc/nologin`, which blocks logins. A value such as `-delete` made *Clean artifacts* delete the files in your output folder without asking. The variable is now ignored; the copy of a downloaded installer always goes to `~/acronis-installer/`.
+* **"Run this file as root?" (N8-3)**: a `y` that was held down before the question and repeated slowly (stalled SSH, busy host) could answer it. In a terminal you now have to type `yes` and press Enter; anything else means No. `cli` mode never asks, and without a terminal `y` or `yes` still counts.
 * Without a terminal, only `y` or `yes` now counts as Yes.
 
 **Known, not yet fixed (tracked separately):**

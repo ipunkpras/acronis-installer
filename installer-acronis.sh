@@ -629,6 +629,18 @@ ui_confirm() {
   (( _cur == 0 )) && printf -v "$_var" y || printf -v "$_var" n
 }
 
+# ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
+#   For a question whose Yes runs a file as root: one key is not enough, it can
+#   come late from a key that was held down before. Without a terminal there is
+#   no such key, and y or yes counts, as in ui_confirm.
+ui_confirm_typed() {
+  local _out=$1 _q=$2 _a=''
+  if (( ! UI_TTY )); then ui_confirm "$_out" "$_q" n; return 0; fi
+  ui_text _a "$_q" "" 0 "type yes and press Enter to run it, anything else means No" || _a=''
+  _a=${_a//[[:space:]]/}
+  [[ ${_a,,} == yes ]] && printf -v "$_out" y || printf -v "$_out" n
+}
+
 ##############  UTILS  ########################
 # 3.0.0: same names/signatures as before — every call site now renders
 # clack-style without touching the logic around it.
@@ -1051,9 +1063,9 @@ _redact() {
   done
 }
 
-# Forget keys typed before a question, until none came for 0.2 s. That covers
-# a held key once it repeats, not one pressed so late that its repeat starts
-# after the question. Depends on stdin only: the output may be piped (| tee).
+# Forget keys typed before a question, until none came for 0.2 s. A key that
+# repeats more slowly gets through, so the question also needs a typed yes
+# (ui_confirm_typed). Depends on stdin only: the output may be piped (| tee).
 # A failed read can also be a typed Ctrl-D, so go on until the read really
 # timed out (status > 128).
 _drain_keys() {
@@ -1098,7 +1110,7 @@ _trusted_copy() {   # file root|ask|always OUTVAR [allow_sticky]
     ui_line "size     $(_ui_human "$TRUST_SIZE") ($TRUST_SIZE bytes)"
     ui_line "SHA-256  $_sha"
     _drain_keys   # a key pressed during the checksum is not an answer
-    ui_confirm _ok "Run this file as root?" n
+    ui_confirm_typed _ok "Run this file as root?"
     if [[ $_ok != y ]]; then exec 9<&-; _no "not confirmed"; return 2; fi
     audit "confirmed: $_src owner=$TRUST_UID sha256=$_sha"
   fi
@@ -2896,7 +2908,7 @@ run_acropsh() {
       ui_line "${DIM}and run this item again.${RESET}"
       pause; return 1
     fi
-    # A manual zip is checked like a local installer and always needs a Yes.
+    # A manual zip is checked like a local installer and always needs a typed yes.
     info "Found a manually saved $zip_file"
     _trusted_copy "$zip_file" always zip_file; code=$?
     if (( code == 2 )); then
@@ -3039,7 +3051,7 @@ help_topic() {
      _h_sec "Tips"
      _h_tip "Do not press Ctrl-C while the installer runs." \
             "Skip the download: sudo cp the .bin to ~/acronis-installer/ first." \
-            "  (a file that belongs to you needs an extra Yes)"
+            "  (a file that belongs to you: type yes to confirm)"
      ;;
   u) _h_page "Uninstall agent" u
      _h_sec "What it does";   _h_txt "Removes the agent COMPLETELY: program, config, logs and registration."
@@ -3123,7 +3135,7 @@ help_topic() {
             "Report: ~/acronis-installer/*-service_summary.html (readable over SFTP)"
      _h_sec "Tips"
      _h_tip "Download blocked? Get the zip in a browser, sudo cp it to" \
-            "  ~/acronis-installer/acropsh.zip, run this again, answer Yes."
+            "  ~/acronis-installer/acropsh.zip, run this again, type yes."
      ;;
   c) _h_page "CVT port checker" c
      _h_sec "What it does";   _h_txt "Tests every network port the agent needs to reach the portal."
