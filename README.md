@@ -79,7 +79,7 @@ Every option is reached with the arrow keys + Enter, or directly with its shortc
 
 ### Install agent `(i)`
 1. **Installer source** — the tool looks for an agent installer already on the machine (`*AgentFor*Linux*.bin` in `~/acronis-installer/` and the folder you started the script from; newest first). `/tmp` is not searched. See *Which local files are accepted* below. If one is found you choose: **use the local file** (no portal, no download) or **Download from portal**. If none is found it goes straight to the download.
-2. *Download only:* pick the **portal** (Datacomm preset, or a custom download-base URL + optional `-C` registration server).
+2. *Download only:* pick the **portal** (Datacomm preset, or a custom `https://` download-base URL + optional `-C` registration server).
 3. *Download only:* the version list is fetched live — pick one (newest first, marked *latest*).
 4. *Download only:* installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to a keyword filter + list on unsupported arch. Then it is downloaded (validated, progress bar).
 5. Enter your **Registration Token** — input is masked (`•••`), and the token goes into a mode-600 options-file (never visible in `ps`, shredded after install or on Ctrl-C).
@@ -95,7 +95,7 @@ Every option is reached with the arrow keys + Enter, or directly with its shortc
 
 **Folder links:** the last folder of a path may not be a symlink. A symlink that belongs to root is accepted higher up in the path and when written as `folder/.`. If you start the tool inside such a folder, `ACRONIS_BIN=./file` is accepted, and so is a bare file name in `manual` mode; a bare name in `cli` mode and the menu search are refused. The real folder and file behind it are always checked.
 
-Root runs everything from a private folder `/var/lib/acronis-installer.<PID>.*/` (root-owned, `0700`), so nothing it executes can be swapped after the check. This covers the whole chain, not only the `.bin`: the Acronis wrapper extracts the real installer and its libraries into `HOME`, and unpacks its packages into the temp dir, all of which are pointed inside the private folder (`HOME`, `TMPDIR` and `--tmp-dir`), checked again right before the program starts. **A downloaded installer is written straight into this private folder too** and run from there; `~/acronis-installer/` only receives a non-executable copy for reuse. This still does not prove that Acronis made the file (that check is future work).
+Root runs everything from a private folder `/var/lib/acronis-installer.<PID>.*/` (root-owned, `0700`), so nothing it executes can be swapped after the check. This covers the whole chain, not only the `.bin`: the Acronis wrapper extracts the real installer and its libraries into `HOME`, and unpacks its packages into the temp dir, all of which are pointed inside the private folder (`HOME`, `TMPDIR` and `--tmp-dir`), checked again right before the program starts. **A downloaded installer is written straight into this private folder too** and run from there; `~/acronis-installer/` only receives a non-executable copy for reuse. This does not prove that Acronis made the file, see *How far a download can be trusted* in the changelog.
 
 Because the whole installer chain is staged under `/var/lib`, an install needs roughly **2 × the installer size + 200 MB** free there (about 2.6 GB for the current agent). The tool checks this before it downloads anything and, on **Reinstall**, again before the old agent is removed, and stops with a clear message if the space is short. Concurrent sessions each get their own private folder and never share a path. `/var/lib` must not be mounted `noexec`.
 
@@ -264,7 +264,7 @@ ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
 | Env var | Meaning | Default |
 |---|---|---|
 | `ACRONIS_TOKEN` | Registration token (**required in cli mode**) | — |
-| `ACRONIS_PORTAL` | `1` = Datacomm preset, or a full download-base URL | `1` |
+| `ACRONIS_PORTAL` | `1` = Datacomm preset, or a full download-base URL (`https://` only) | `1` |
 | `ACRONIS_RAIN` | `-C` registration-server override (custom portals) | .bin built-in |
 | `ACRONIS_VERSION` | Exact version, or `latest` | `latest` |
 | `ACRONIS_COMPONENT` | e.g. `AgentForProxmox` | standard agent |
@@ -341,10 +341,12 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **`TMP_DIR` (N8-2)**: this undocumented variable let your user choose a path at which root made a folder, for example `/etc/nologin`, which blocks logins. A value such as `-delete` made *Clean artifacts* delete the files in your output folder without asking. The variable is now ignored; the copy of a downloaded installer always goes to `~/acronis-installer/`.
 * **"Run this file as root?" (N8-3)**: a `y` that was held down before the question and repeated slowly (stalled SSH, busy host) could answer it. In a terminal you now have to type `yes` and press Enter; anything else means No. `cli` mode never asks, and without a terminal `y` or `yes` still counts.
 * Without a terminal, only `y` or `yes` now counts as Yes.
+* **Download authenticity (H4)**: the version list and the file list were fetched again *without* checking the certificate if the first try failed, so someone who controls the network or the proxy could forge them. That second try is gone: a certificate that is not trusted now stops the install with a message, and nothing is downloaded. Everything the tool fetches (lists, installer, acropsh, CVT) must be `https`, also after a redirect.
+  * **Custom portals need `https://`** and a plain address, `https://host[:port]/path`. An `http://` portal is refused, because root would run what it sends. A portal with a self-signed certificate works once its CA is in the system's trust store.
+  * Only plain file names from the list are used. A name with a path, another host or special characters is ignored.
+  * **What this does not cover:** see *How far a download can be trusted* below.
 
-**Known, not yet fixed (tracked separately):**
-
-* **H4** — the version list and the file list are fetched again *without* checking the certificate if the first try fails. Someone who controls the network or the proxy can therefore forge these lists, for example to make the tool install an older version. The `.bin` itself is downloaded with a certificate check from an `https` portal, so it still comes from the real server. Removing the retry belongs to H4.
+**How far a download can be trusted:** the tool proves that the installer came unchanged from the portal, because the certificate is checked and the size is compared. It does not prove that Acronis made the file. We found no checksum or signature that Acronis publishes for the Linux `.bin`, and a checksum on the portal itself would come from the same server, so the tool does not pretend to check one. Whoever controls the portal, or a CA in your system's trust store, could still deliver a changed installer. The SHA-256 of every downloaded installer is in the install log, so you can compare it between machines or ask Acronis support.
 
 </details>
 

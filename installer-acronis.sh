@@ -1305,9 +1305,9 @@ show_main_menu() {
 # plain su can keep HOME and the variables of the user, and a ~/.curlrc or
 # ~/.wgetrc can write any file. So: no config files, HOME of root, and only
 # the variables listed here. Proxies stay, many servers need them; the CA
-# certificates are always those of the system. So a proxy cannot fake what curl
-# downloads over https (.bin, CVT, acropsh). It can fake the version and file
-# lists: fetch_page retries without checking the certificate.
+# certificates are always those of the system and always checked, and nothing is
+# fetched without https, not even after a redirect. So neither a proxy nor the
+# network can fake a page or a download.
 # Never returns: call it in a subshell, then $! is curl or wget itself.
 _fetch() {   # curl|wget args
   local p=$1 v; shift
@@ -1318,19 +1318,26 @@ _fetch() {   # curl|wget args
     esac
   done
   export HOME=/root
-  [[ $p == curl ]] && exec curl -q "$@"   # -q only works as the first option
+  [[ $p == curl ]] && exec curl -q --proto '=https' "$@"   # -q only works as the first option
+  set -- --max-redirect=0 "$@"   # wget cannot limit redirects to https
   wget --no-config --version >/dev/null 2>&1 && exec wget --no-config "$@"
   export WGETRC=/dev/null   # wget 1.14 (CentOS 7) has no --no-config
   exec wget "$@"
 }
-# wget with --no-check-certificate fallback (self-signed on some tenants).
-# Known gap (H4): whoever controls the network or the proxy can then forge these
-# lists, for example to offer only an old version.
+# Version and file lists of a portal. Never a second try without checking the
+# certificate: whoever controls the network could then forge these lists, for
+# example to offer only an old version. Exit code of wget, 5 = certificate.
 fetch_page() {
-  local url=$1 out
-  out=$(_fetch wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
-  out=$(_fetch wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
-  return 1
+  local out rc
+  out=$(_fetch wget -qO- "$1" 2>/dev/null); rc=$?
+  (( rc == 0 )) || return "$rc"
+  printf '%s' "$out"
+}
+# Download base URL of a portal: https://host[:port][/path], nothing else (no
+# user name, no query, no "..", no characters that mean something elsewhere).
+_url_ok() {
+  local LC_ALL=C
+  [[ $1 =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~+-]+)*$ && $1/ != */../* && $1/ != */./* ]]
 }
 # 3.0.0: file variant so the fetch can run under run_bg (spinner)
 fetch_page_to() { fetch_page "$1" > "$2"; }
@@ -1384,7 +1391,8 @@ download() {
   (( UI_TTY )) && printf '\r\033[K'
   ui_cursor_show
   got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
-  if [[ $rc -ne 0 || ( ${expected:-0} -gt 0 && $got -ne $expected ) ]]; then
+  # an empty file: wget2 (Fedora) ends with 0 when it does not follow a redirect
+  if [[ $rc -ne 0 || $got -eq 0 || ( ${expected:-0} -gt 0 && $got -ne $expected ) ]]; then
     rm -f "$dest.tmp"
     printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
       "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
@@ -1548,11 +1556,11 @@ install_prepare() {
       local p_in=${ACRONIS_PORTAL:-1}
       if [[ $p_in =~ ^[0-9]+$ ]] && (( p_in >= 1 && p_in <= ${#PORTALS[@]} )); then
         IFS='|' read -r _ DL I_RAIN <<< "${PORTALS[$((p_in-1))]}"
-      elif [[ $p_in == *"://"* ]]; then
+      elif _url_ok "${p_in%/}"; then
         DL=${p_in%/}
         I_RAIN=${ACRONIS_RAIN:-}; I_RAIN=${I_RAIN%/}   # 3.0.0: was unbound under set -u
       else
-        error "ACRONIS_PORTAL must be a preset number (1) or a full URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
+        error "ACRONIS_PORTAL must be a preset number (1) or a full https:// URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
       fi
       info "Portal: $DL${I_RAIN:+ (reg: $I_RAIN)}"
     else
@@ -1567,8 +1575,8 @@ install_prepare() {
         while :; do
           ui_text DL "Download base URL" "" 1 "e.g. https://portal.example.com/download/u/baas/4.0" \
             || { warn "Install cancelled"; return 1; }
-          [[ $DL == http*://* ]] && break
-          warn "URL must start with http:// or https://"
+          _url_ok "${DL%/}" && break
+          warn "Use only https://<host>[:port]/<path>, letters, digits and . _ ~ + - (http is not safe: root runs the download)"
         done
         ui_text I_RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" || I_RAIN=""
         I_RAIN=${I_RAIN%/}
@@ -1582,10 +1590,10 @@ install_prepare() {
     step "Version"
     local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
     run_bg "Fetching versions from $DL" fetch_page_to "$DL/" "$tmpf" \
-      || { error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
+      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
     page=$(<"$tmpf")
     local -a vers=()
-    mapfile -t vers < <(grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/)' <<<"$page" | sort -uVr)
+    mapfile -t vers < <(grep -oP 'href="\K[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?=/")' <<<"$page" | sort -uVr)
     [[ ${#vers[@]} -eq 0 ]] && { error "No version found on $DL"; return 1; }
 
     local DL_VERSION i
@@ -1613,10 +1621,11 @@ install_prepare() {
     step "Installer files"
     local BASE_URL="$DL/$DL_VERSION"
     run_bg "Scanning installers" fetch_page_to "$BASE_URL/" "$tmpf" \
-      || { error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
+      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
     page=$(<"$tmpf")
     local -a installers=()
-    mapfile -t installers < <(grep -oP 'href="\K[^\"]+\.(bin|exe|dmg|spk)(?=\")' <<<"$page" | sort -uV)
+    # plain file names only: no path, no other host, nothing for the terminal
+    mapfile -t installers < <(LC_ALL=C grep -oP 'href="\K[A-Za-z0-9][A-Za-z0-9._+-]{0,199}\.(bin|exe|dmg|spk)(?=")' <<<"$page" | sort -uV)
     [[ ${#installers[@]} -eq 0 ]] && { error "No installer found"; return 1; }
 
     # architecture auto-select (2.4.3)
@@ -3498,7 +3507,7 @@ manual_install() {
 #   ACRONIS_MODE=cli ACRONIS_TOKEN=xxx [options] sudo -E ./installer-acronis.sh
 #   ACRONIS_MODE=manual [ACRONIS_BIN=/path/to/downloaded.bin] sudo -E ./installer-acronis.sh
 # options:
-#   ACRONIS_PORTAL    1 = Datacomm preset | full download-base URL (default 1)
+#   ACRONIS_PORTAL    1 = Datacomm preset | full https:// download-base URL (default 1)
 #   ACRONIS_RAIN      reg-server override -C (only with URL portal)
 #   ACRONIS_VERSION   exact version | latest (default latest)
 #   ACRONIS_COMPONENT component id e.g. AgentForProxmox (default standard)
