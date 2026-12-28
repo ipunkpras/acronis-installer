@@ -26,6 +26,7 @@ for _v in $(compgen -A shopt inherit_errexit) ${BASHOPTS//:/ }; do
     *) shopt -u "$_v" 2>/dev/null;;
   esac
 done
+umask 022   # not the one of the user: with 0 everyone could change the logs
 # The only PATH of this tool and of all it starts; exported below.
 SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PATH=$SYS_PATH
