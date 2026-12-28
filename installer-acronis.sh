@@ -771,6 +771,8 @@ pause() {
 CLEANUP_FILES=() BG_PID=''   # BG_PID: background program that must not outlive us
 TTY_SAVE=''                  # terminal settings to restore (stty -g)
 STOP_WAIT=60                 # seconds a program gets to end by itself before it is killed
+STOP_GRACE=0                 # after Ctrl-C: seconds before the first TERM
+VENDOR_LOCK=/tmp/trueimage_inst.lock   # of the Acronis wrapper: holds its PID
 LIVE_LOG='' LIVE_NAME=''     # log still being written, copied to the output folder on exit
 on_exit() {
   local f inst=${I_PID:-}
@@ -805,7 +807,9 @@ on_exit() {
 }
 _interrupted() { trap '' INT TERM HUP PIPE; echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit "$1"; }
 trap on_exit EXIT
-trap '_interrupted 130' INT TERM
+# Ctrl-C reaches the programs directly as well, so they may be cleaning up already
+trap 'STOP_GRACE=2; _interrupted 130' INT
+trap '_interrupted 130' TERM
 trap '_interrupted 129' HUP
 
 # Sets TREE to the given processes and everything they started, as pid:starttime
@@ -833,21 +837,34 @@ _tree() {   # pid[:starttime]... -> TREE, every parent before its children
     done
   done
 }
+# The Acronis wrapper does not start while its lock file exists, and it could
+# not remove the file if it was killed, or if a second Ctrl-C hit its rm. So
+# remove the file, but only if it holds the PID of the wrapper that this run
+# started and that has just ended: then it cannot belong to another install.
+_drop_vendor_lock() {   # pid
+  local o p
+  o=$(stat -c '%f|%u|%s' -- "$VENDOR_LOCK" 2>/dev/null) || return 0
+  # a regular file (mode 8...) of root, so no other user can swap it in /tmp for a FIFO or a link
+  [[ $o =~ ^8[0-9a-f]{3}\|0\|[0-9]{1,2}$ ]] || return 0
+  p=$(timeout 2 head -c 32 -- "$VENDOR_LOCK" 2>/dev/null)
+  [[ $p == "$1" ]] || return 0
+  rm -f -- "$VENDOR_LOCK" && log_msg "Removed the lock file of the stopped installer: $VENDOR_LOCK"
+}
 # Ends a program and all it started. The Acronis wrapper is a shell: it acts on
 # TERM only after its child has ended, so every process gets the signal, parents
 # first: else the wrapper could go on with its next step when the child ends. What
 # starts later is probably its cleanup (rm of the lock file), so that gets 5 s
 # before its own TERM. What still runs after STOP_WAIT seconds is killed, the
-# first process last.
+# first process last. The lock file is looked at only when all have ended.
 _stop_tree() {   # pid
   local t0=$SECONDS p first=1 known=("$1")
   local -a TREE=()
   local -A due=()   # when to send TERM, "sent" = done
   while :; do
     _tree "${known[@]}"
-    (( ${#TREE[@]} )) || return 0
+    (( ${#TREE[@]} )) || { _drop_vendor_lock "$1"; return 0; }
     for p in "${TREE[@]}"; do
-      [[ -n ${due[$p]:-} ]] || due[$p]=$(( first ? 0 : SECONDS + 5 ))
+      [[ -n ${due[$p]:-} ]] || due[$p]=$(( SECONDS + (first ? STOP_GRACE : 5) ))
     done
     known=("${TREE[@]}") first=0
     for p in "${TREE[@]}"; do
