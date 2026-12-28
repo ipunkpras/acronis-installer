@@ -425,7 +425,8 @@ _ui_sym() {
 # ---- select ------------------------------------------------------------
 # ui_select OUTVAR "message" DEFAULT_INDEX "key|label|hint" ...
 #   key  = optional one-letter shortcut (selects immediately)
-#   sets OUTVAR to the chosen index; returns 1 on Esc / EOF (cancelled)
+#   sets OUTVAR to the chosen index; returns 1 on Esc (cancelled), 2 when the
+#   input has ended: a menu that is shown again must then stop, not loop
 _ui_opt() {   # idx cur key label hint cols labelwidth
   local _i=$1 _c=$2 _k=$3 _l=$4 _h=$5 _cols=$6 _lw=${7:-0} _room
   _room=$(( _cols - 8 - (${#_k} ? 2 : 0) ))
@@ -468,7 +469,7 @@ ui_select() {
       ui_line "$((_i+1))) $_l${_h:+  - $_h}"
     done
     while :; do
-      read -rp "$S_BAR  number [$((_cur+1))]: " _num || return 1
+      read -rp "$S_BAR  number [$((_cur+1))]: " _num || { echo; return 2; }
       [[ -z $_num ]] && _num=$((_cur+1))
       [[ $_num =~ ^[0-9]+$ ]] && (( _num >= 1 && _num <= _n )) && break
     done
@@ -498,7 +499,7 @@ ui_select() {
     _foot="up/down move ${S_DOT} enter select ${S_DOT} esc cancel"
     (( _n > _vis )) && _foot="$((_cur+1))/$_n ${S_DOT} $_foot"
     printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_END" "$RESET" "$DIM" "$_foot" "$RESET"
-    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1; }
+    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 2; }
     case $_key in
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
@@ -587,15 +588,17 @@ ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 # ---- confirm -------------------------------------------------------------
 # ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
 #   y / n keys answer at once, arrows/tab toggle, enter accepts; Esc = n
+#   End of input = n and return 1, never the default: nobody answered. Where n
+#   means "go on", the caller must stop on 1.
 ui_confirm() {
-  local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a
+  local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a _rc=0
   [[ $_def == y ]] && _cur=0 || _cur=1
   ui_bar
   if (( ! UI_TTY )); then
-    read -rp "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " _a || _a=''
+    read -rp "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " _a || [[ -n $_a ]] || { _a=n _rc=1; echo; }
     _a=${_a:-$_def}
     [[ $_a =~ ^[Yy]([Ee][Ss])?$ ]] && printf -v "$_var" y || printf -v "$_var" n
-    return 0
+    return "$_rc"
   fi
   ui_cursor_hide
   local _drawn=0 _y _n
@@ -609,7 +612,7 @@ ui_confirm() {
       _y="$DIM$S_OFF Yes$RESET"; _n="$GREEN$S_ON$RESET No"
     fi
     printf '\r\033[K%s%s%s  %s %s/ %s\n' "$CYAN" "$S_BAR" "$RESET" "$_y" "$DIM" "$RESET$_n"
-    IFS= read -rsn1 _key || { _cur=1; break; }
+    IFS= read -rsn1 _key || { _cur=1 _rc=1; break; }
     case $_key in
       y|Y) _cur=0; break;;
       n|N) _cur=1; break;;
@@ -627,6 +630,7 @@ ui_confirm() {
   ui_line "$DIM$( (( _cur == 0 )) && echo Yes || echo No )$RESET"
   ui_cursor_show
   (( _cur == 0 )) && printf -v "$_var" y || printf -v "$_var" n
+  return "$_rc"
 }
 
 # ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
@@ -1265,7 +1269,7 @@ MENU_ITEMS=(
 LAST_MENU=0
 
 show_main_menu() {
-  local t0 ms host agent portal sel key
+  local t0 ms host agent portal sel key rc
   t0=$(date +%s%N)
   host=$(status_host); agent=$(status_agent); portal=$(status_portal)
   ms=$(( ($(date +%s%N) - t0) / 1000000 ))
@@ -1278,7 +1282,14 @@ show_main_menu() {
   ui_line "${GREEN}${S_ARROW}${RESET}  ${BOLD}Portal${RESET}   $portal"
   ui_line "${DIM}${S_ARROW}  $(TZ=Asia/Jakarta date '+%a %d %b %Y %H:%M') WIB ${S_DOT} ready in ${RESET}${BOLD}${ms} ms${RESET}"
 
-  ui_select sel "What do you want to do?" "$LAST_MENU" "${MENU_ITEMS[@]}" || return 0
+  ui_select sel "What do you want to do?" "$LAST_MENU" "${MENU_ITEMS[@]}"; rc=$?
+  if (( rc == 2 )); then
+    audit "MENU: end of input"
+    error "The input has ended, so the menu cannot go on"
+    ui_line "The menu needs a terminal. Without one, use ACRONIS_MODE=cli (with sudo: sudo -E)."
+    exit 1
+  fi
+  (( rc )) && return 0
   LAST_MENU=$sel
   key=${MENU_ITEMS[$sel]%%|*}
   case "$key" in
@@ -1749,7 +1760,7 @@ install_prepare() {
   if [[ $MODE == cli ]]; then
     [[ ${ACRONIS_DEBUG:-0} == 1 ]] && { I_DBG_ARG="-d"; info "Installer debug log: on"; }
   else
-    ui_confirm dbg "Enable installer verbose debug log?" n
+    ui_confirm dbg "Enable installer verbose debug log?" n || { warn "Install cancelled"; return 1; }
     [[ $dbg == y ]] && I_DBG_ARG="-d"
   fi
   log_msg "Debug: ${I_DBG_ARG:-off}"
@@ -2716,7 +2727,7 @@ run_backup_traffic_debug() {
   local name; name="backup_traffic_$(hostname)_$(date +%F).log"
   local output_file   # private while it is written, copied to the output folder at the end
   local iface rx0 tx0 rx1 tx1 rate_rx rate_tx cum_rx cum_tx line stopkey
-  local samples=0 idle=0 nconn=0 maxconn=0 portal_ips verdict conns peer proc avg_tx
+  local rc samples=0 idle=0 nconn=0 maxconn=0 portal_ips verdict conns peer proc avg_tx
   cum_rx=0; cum_tx=0
 
   iface=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'dev \K[^ ]+')
@@ -2766,9 +2777,11 @@ run_backup_traffic_debug() {
       "$(awk -v b="$cum_rx" 'BEGIN{printf "%.1f", b/1048576}')" "$(awk -v b="$cum_tx" 'BEGIN{printf "%.1f", b/1048576}')"
     echo "$line" >> "$output_file"
     ui_line "$line"
-    if read -rsn1 -t 2 stopkey 2>/dev/null; then
-      [[ ${stopkey,,} == "q" ]] && break
-    fi
+    read -rsn1 -t 2 stopkey 2>/dev/null; rc=$?
+    # > 128: no key within 2 s. Any other failure: the input has ended, and
+    # this loop would run on forever without a pause
+    (( rc > 0 && rc <= 128 )) && break
+    [[ $rc == 0 && ${stopkey,,} == q ]] && break
     nconn=$(agent_conns "$portal_ips" | grep -c .)
     (( nconn > maxconn )) && maxconn=$nconn
     # 3.1.3: "idle" = upload (TX) below 5 KB/s — the whole NIC is never

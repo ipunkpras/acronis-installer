@@ -287,7 +287,7 @@ Behavior: missing token / unknown version / bad component → clean error messag
   failed_when: acronis.rc != 0
 ```
 
-> `sudo -E` (or `sudo -E env ACRONIS_...=...`) is required: plain `sudo` strips env vars, so the script would fall back to GUI mode.
+> `sudo -E` (or `sudo -E env ACRONIS_...=...`) is required: plain `sudo` strips env vars, so the script would fall back to GUI mode. Without a terminal it then stops with exit code 1.
 
 ---
 
@@ -345,6 +345,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
   * **Custom portals need `https://`** and a plain address, `https://host[:port]/path`. An `http://` portal is refused, because root would run what it sends. A portal with a self-signed certificate works once its CA is in the system's trust store.
   * Only plain file names from the list are used. A name with a path, another host or special characters is ignored.
   * **What this does not cover:** see *How far a download can be trusted* below.
+* **Menu without input (H5)**: started without a terminal (cron, Ansible, a pipe, a closed SSH session, or `sudo` without `-E` that lost `ACRONIS_MODE=cli`), the menu printed itself forever. When the input ends, the tool now stops with a message and exit code 1. *Backup traffic debug* stops too. A question that nobody can answer counts as No, also where Yes is the default, and an install or reinstall whose questions are not all answered is cancelled before anything is changed.
 
 **How far a download can be trusted:** the tool proves that the installer came unchanged from the portal, because the certificate is checked and the size is compared. It does not prove that Acronis made the file. We found no checksum or signature that Acronis publishes for the Linux `.bin`, and a checksum on the portal itself would come from the same server, so the tool does not pretend to check one. Whoever controls the portal, or a CA in your system's trust store, could still deliver a changed installer. The SHA-256 of every downloaded installer is in the install log, so you can compare it between machines or ask Acronis support.
 
