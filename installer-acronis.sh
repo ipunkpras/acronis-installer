@@ -470,8 +470,12 @@ ui_select() {
       ui_line "$((_i+1))) $_l${_h:+  - $_h}"
     done
     while :; do
-      read -rp "$S_BAR  number [$((_cur+1))]: " _num || { echo; return 2; }
+      _ui_plain _num 0 "$S_BAR  number [$((_cur+1))]: " || { _i=$?; echo; ui_line "cancelled"; return "$_i"; }
       [[ -z $_num ]] && _num=$((_cur+1))
+      if [[ $_num == [qQ] ]]; then   # as in the drawn menu: the item with that key, else cancel
+        for _i in "${!_opts[@]}"; do [[ ${_opts[$_i]} == [qQ]'|'* ]] && _num=$((_i+1)); done
+        [[ $_num == [qQ] ]] && { ui_line "cancelled"; return 1; }
+      fi
       [[ $_num =~ ^[0-9]+$ ]] && (( _num >= 1 && _num <= _n )) && break
     done
     printf -v "$_var" '%s' "$((_num-1))"
@@ -535,7 +539,8 @@ ui_select() {
 }
 
 # ---- text / password ----------------------------------------------------
-# _ui_read OUTVAR secret(0|1)  one line from the terminal; 1 = Esc or Ctrl-D
+# _ui_read OUTVAR secret(0|1)  one line from the terminal; 1 = Esc, 2 = Ctrl-D
+#   or the terminal is gone
 #   The line mode of the terminal would only hand Esc over together with Enter,
 #   as a part of the text. So the keys are read one by one: Esc alone cancels at
 #   once; arrow keys and paste marks (Esc [ ...) are skipped.
@@ -544,7 +549,7 @@ _ui_read() {
   TTY_SAVE=$(stty -g 2>/dev/null)
   stty -icanon -echo min 1 time 0 2>/dev/null   # also between two keys: a pasted token must not show up
   while :; do
-    IFS= read -rsn1 _k || { _rc=1; break; }
+    IFS= read -rsn1 _k || { _rc=2; break; }
     case $_k in
       ''|$'\r') break;;
       $'\e')
@@ -563,7 +568,7 @@ _ui_read() {
         if [[ $_k == $'\x15' ]]; then _s=''
         else _s=${_s%"${_s##*[![:space:]]}"}; _s=${_s%"${_s##*[[:space:]]}"}; fi
         (( _hide )) || while (( _i-- > ${#_s} )); do printf '\b \b'; done;;
-      $'\x04') [[ -n $_s ]] || { _rc=1; break; };;
+      $'\x04') [[ -n $_s ]] || { _rc=2; break; };;
       [[:cntrl:]]) ;;
       *) _s+=$_k; (( _hide )) || printf '%s' "$_k";;
     esac
@@ -574,6 +579,25 @@ _ui_read() {
   printf -v "$_out" '%s' "$_s"
   return "$_rc"
 }
+# _ui_plain OUTVAR secret(0|1) "prompt"  one answer for the plain prompts: the
+#   output is piped or there is no terminal. 1 = Esc, 2 = end of input. With
+#   "| tee log" the keyboard is still a terminal, so Esc must cancel there too.
+#   What is typed goes to stderr, like the prompt, not into the piped output.
+_ui_plain() {
+  local _pv='' _prc=0
+  if [[ -t 0 ]]; then
+    printf '%s' "$3" >&2
+    _ui_read _pv "$2" >&2 || { _prc=$?; _pv=''; }
+    # no spaces around it, as below; not with <<<, that can be a file on disk
+    _pv=${_pv#"${_pv%%[![:space:]]*}"}; _pv=${_pv%"${_pv##*[![:space:]]}"}
+  else
+    read -r _pv || _prc=2    # the last line may have no line end: the caller decides
+    (( $2 )) && echo
+    [[ $_pv == *$'\e'* ]] && _pv='' _prc=1
+  fi
+  printf -v "$1" '%s' "$_pv"
+  return "$_prc"
+}
 
 # ui_text OUTVAR "message" [default] [required 0|1] [hint] [secret 0|1]
 #   returns 1 on Esc or end of input (Ctrl-D): the caller must cancel, not go on
@@ -582,8 +606,7 @@ ui_text() {
   local _val='' _typed='' _extra=0 _cols _up _shown
   ui_bar
   if (( ! UI_TTY )); then
-    if (( _sec )); then read -rsp "$_msg: " _typed || return 1; echo
-    else read -rp "$_msg${_def:+ [$_def]}: " _typed || return 1; fi
+    _ui_plain _typed "$_sec" "$_msg${_def:+ [$_def]}: " || { echo; ui_line "cancelled"; return 1; }
     _val=${_typed:-$_def}
     [[ $_req == 1 && -z $_val ]] && return 1
     printf -v "$_var" '%s' "$_val"
@@ -633,7 +656,8 @@ ui_confirm() {
   [[ $_def == y ]] && _cur=0 || _cur=1
   ui_bar
   if (( ! UI_TTY )); then
-    read -rp "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " _a || [[ -n $_a ]] || { _a=n _rc=1; echo; }
+    _ui_plain _a 0 "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " || [[ -n $_a ]] || { _a=n _rc=1; echo; }
+    [[ $_a == [qQ] ]] && _a=n _rc=1
     _a=${_a:-$_def}
     [[ $_a =~ ^[Yy]([Ee][Ss])?$ ]] && printf -v "$_var" y || printf -v "$_var" n
     return "$_rc"
@@ -1646,6 +1670,8 @@ find_local_installers() {
   done | sort -rn | cut -d' ' -f2-
 }
 
+# only printable ASCII?
+_token_ok() { local LC_ALL=C; [[ $1 != *[^[:print:]]* ]]; }
 install_prepare() {
   I_LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
   I_LOG_ROOT="/var/log/$(basename -- "$I_LOG" .log)-$$.log"
@@ -1902,6 +1928,15 @@ install_prepare() {
   else
     ui_password I_TOKEN "Registration token" 1 "input hidden ${S_DOT} paste and press Enter" \
       || { warn "Install cancelled"; return 1; }
+  fi
+  # e.g. an Esc byte: must not get to the installer, least of all after a
+  # reinstall has removed the agent
+  if ! _token_ok "$I_TOKEN"; then
+    I_TOKEN=''
+    error "The registration token holds characters that cannot be part of it (control or non-ASCII characters)"
+    ui_line "Nothing was changed. Copy it again from the portal: XXXX-XXXX-XXXX."
+    log_msg "ERROR: bad characters in the token"
+    return 1
   fi
   log_msg "Token: $([[ -n $I_TOKEN ]] && echo 'provided (hidden)' || echo 'none - keep existing registration')"
 
