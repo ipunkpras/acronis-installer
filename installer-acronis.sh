@@ -425,7 +425,8 @@ _ui_sym() {
 # ---- select ------------------------------------------------------------
 # ui_select OUTVAR "message" DEFAULT_INDEX "key|label|hint" ...
 #   key  = optional one-letter shortcut (selects immediately)
-#   sets OUTVAR to the chosen index; returns 1 on Esc (cancelled), 2 when the
+#   sets OUTVAR to the chosen index; returns 1 on Esc, or q if no item has that
+#   shortcut (cancelled), 2 when the
 #   input has ended: a menu that is shown again must then stop, not loop
 _ui_opt() {   # idx cur key label hint cols labelwidth
   local _i=$1 _c=$2 _k=$3 _l=$4 _h=$5 _cols=$6 _lw=${7:-0} _room
@@ -521,6 +522,7 @@ ui_select() {
         done
         if (( _hit >= 0 )); then _cur=$_hit; break; fi
         case $_key in
+          q|Q) _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
           k) (( _cur = _cur > 0 ? _cur - 1 : _n - 1 ));;
           j) (( _cur = _cur < _n - 1 ? _cur + 1 : 0 ));;
         esac;;
@@ -533,8 +535,48 @@ ui_select() {
 }
 
 # ---- text / password ----------------------------------------------------
+# _ui_read OUTVAR secret(0|1)  one line from the terminal; 1 = Esc or Ctrl-D
+#   The line mode of the terminal would only hand Esc over together with Enter,
+#   as a part of the text. So the keys are read one by one: Esc alone cancels at
+#   once; arrow keys and paste marks (Esc [ ...) are skipped.
+_ui_read() {
+  local _out=$1 _hide=$2 _k _s='' _i _rc=0
+  TTY_SAVE=$(stty -g 2>/dev/null)
+  stty -icanon -echo min 1 time 0 2>/dev/null   # also between two keys: a pasted token must not show up
+  while :; do
+    IFS= read -rsn1 _k || { _rc=1; break; }
+    case $_k in
+      ''|$'\r') break;;
+      $'\e')
+        _k=''; IFS= read -rsn1 -t 0.05 _k || true
+        [[ $_k == '[' || $_k == O ]] || { _rc=1; break; }
+        _i=0
+        while (( _i++ < 32 )); do
+          _k=''; IFS= read -rsn1 -t 0.05 _k || { _rc=1; break 2; }
+          [[ $_k == [[:alpha:]~] ]] && break
+        done;;
+      $'\x7f'|$'\b')
+        [[ -n $_s ]] || continue
+        _s=${_s%?}; (( _hide )) || printf '\b \b';;
+      $'\x15'|$'\x17')   # Ctrl-U: whole line, Ctrl-W: last word
+        _i=${#_s}
+        if [[ $_k == $'\x15' ]]; then _s=''
+        else _s=${_s%"${_s##*[![:space:]]}"}; _s=${_s%"${_s##*[[:space:]]}"}; fi
+        (( _hide )) || while (( _i-- > ${#_s} )); do printf '\b \b'; done;;
+      $'\x04') [[ -n $_s ]] || { _rc=1; break; };;
+      [[:cntrl:]]) ;;
+      *) _s+=$_k; (( _hide )) || printf '%s' "$_k";;
+    esac
+  done
+  [[ -n $TTY_SAVE ]] && stty "$TTY_SAVE" 2>/dev/null
+  TTY_SAVE=''
+  echo
+  printf -v "$_out" '%s' "$_s"
+  return "$_rc"
+}
+
 # ui_text OUTVAR "message" [default] [required 0|1] [hint] [secret 0|1]
-#   returns 1 on EOF (Ctrl-D)
+#   returns 1 on Esc or end of input (Ctrl-D): the caller must cancel, not go on
 ui_text() {
   local _var=$1 _msg=$2 _def=${3:-} _req=${4:-0} _ph=${5:-} _sec=${6:-0}
   local _val='' _typed='' _extra=0 _cols _up _shown
@@ -551,12 +593,8 @@ ui_text() {
   while :; do
     printf '%s%s%s  %s%s%s%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$_msg" "$RESET" "${_def:+ $DIM($_def)$RESET}"
     [[ -n $_ph ]] && printf '%s%s%s  %s%s%s\n' "$CYAN" "$S_BAR" "$RESET" "$DIM" "$_ph" "$RESET"
-    if (( _sec )); then
-      IFS= read -rsp "$CYAN$S_BAR$RESET  " _typed || { echo; return 1; }
-      echo
-    else
-      IFS= read -rp "$CYAN$S_BAR$RESET  " _typed || { echo; return 1; }
-    fi
+    printf '%s' "$CYAN$S_BAR$RESET  "
+    _ui_read _typed "$_sec" || { ui_line "${DIM}cancelled${RESET}"; return 1; }
     _val=${_typed:-$_def}
     # rows to erase: header + hint + input line (wrap-aware) + old error lines
     _up=$(( $(_ui_nlines $(( 3 + ${#_msg} + (${#_def} ? ${#_def} + 3 : 0) )) "$_cols") \
@@ -587,9 +625,9 @@ ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 
 # ---- confirm -------------------------------------------------------------
 # ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
-#   y / n keys answer at once, arrows/tab toggle, enter accepts; Esc = n
-#   End of input = n and return 1, never the default: nobody answered. Where n
-#   means "go on", the caller must stop on 1.
+#   y / n keys answer at once, arrows/tab toggle, enter accepts
+#   Esc, q and end of input = n and return 1, never the default. Where n means
+#   "go on", the caller must stop on 1.
 ui_confirm() {
   local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a _rc=0
   [[ $_def == y ]] && _cur=0 || _cur=1
@@ -616,13 +654,14 @@ ui_confirm() {
     case $_key in
       y|Y) _cur=0; break;;
       n|N) _cur=1; break;;
+      q|Q) _cur=1 _rc=1; break;;
       ''|' ') break;;
       $'\t'|h|l) _cur=$(( 1 - _cur ));;
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
         case $_rest in
           '[A'|'[B'|'[C'|'[D'|'OA'|'OB'|'OC'|'OD') _cur=$(( 1 - _cur ));;
-          '') _cur=1; break;;
+          '') _cur=1 _rc=1; break;;
         esac;;
     esac
   done
@@ -1729,7 +1768,8 @@ install_prepare() {
           _url_ok "${DL%/}" && break
           warn "Use only https://<host>[:port]/<path>, letters, digits and . _ ~ + - (http is not safe: root runs the download)"
         done
-        ui_text I_RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" || I_RAIN=""
+        ui_text I_RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" \
+          || { warn "Install cancelled"; return 1; }
         I_RAIN=${I_RAIN%/}
       fi
     fi
@@ -1807,7 +1847,7 @@ install_prepare() {
       warn "No automatic match for arch '$arch' — manual selection (${#installers[@]} files)"
       local keyword
       local -a filtered=("${installers[@]}")
-      ui_text keyword "Filter keyword" "" 0 "Enter = show all" || keyword=""
+      ui_text keyword "Filter keyword" "" 0 "Enter = show all" || { warn "Install cancelled"; return 1; }
       if [[ -n $keyword ]]; then
         mapfile -t filtered < <(printf '%s\n' "${installers[@]}" | grep -iF -- "$keyword" || true)
         [[ ${#filtered[@]} -eq 0 ]] && { warn "Nothing matches '$keyword' — showing all"; filtered=("${installers[@]}"); }
@@ -2774,7 +2814,8 @@ transfer_outputs() {
   mapfile -t show < <(tar -tzf "$staging/$tarball" | head -12 | sed "s|^|${DIM}|; s|\$|${RESET}|")
   ui_note "Tarball $tarball" "${show[@]}" "${DIM}size: $sz${RESET}"
 
-  ui_password pw "Password for $user@$host" 0 "leave empty to use SSH key authentication" || pw=""
+  ui_password pw "Password for $user@$host" 0 "leave empty to use SSH key authentication" \
+    || { rm -rf "$staging"; warn "Cancelled — nothing was sent"; pause; return 1; }
 
   # 2.9.17: no sshpass. Password auth uses OpenSSH's NATIVE SSH_ASKPASS: a
   # tiny helper prints the password from an env var that only exists in
@@ -3418,7 +3459,7 @@ help_topic() {
             "$(printf '%-16s' 'Enter')            select" \
             "$(printf '%-16s' 'letter')           jump straight to that item" \
             "$(printf '%-16s' 'y / n')            answer a Yes/No question" \
-            "$(printf '%-16s' 'Esc')              cancel / go back"
+            "$(printf '%-16s' 'Esc')              cancel / go back (also q, except while typing text)"
      _h_sec "Settings (put them before the command)"
      _h_txt "$(printf '%-18s' 'ACRONIS_ASCII=1') plain ASCII symbols (old fonts, PuTTY boxes)" \
             "$(printf '%-18s' 'NO_COLOR=1') no colours" \
