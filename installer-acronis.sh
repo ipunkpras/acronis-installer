@@ -1488,21 +1488,47 @@ _fetch() {   # curl|wget args
 }
 # Version and file lists of a portal. Never a second try without checking the
 # certificate: whoever controls the network could then forge these lists, for
-# example to offer only an old version. Exit code of wget, 5 = certificate.
-fetch_page() {
-  local out rc
-  out=$(_fetch wget -qO- "$1" 2>/dev/null); rc=$?
-  (( rc == 0 )) || return "$rc"
-  printf '%s' "$out"
+# example to offer only an old version. Returns 5 for a bad certificate.
+# Redirects are followed one by one, and only to a plain https address on the
+# same host (any port): never to http, to another host, or with a query.
+# Without curl there are none, wget cannot limit them.
+# Runs under run_bg: what it prints is shown if it fails.
+fetch_page() {   # url file
+  local url=$1 rc r code next host hop=0
+  if ! command -v curl >/dev/null 2>&1; then
+    _fetch wget -qO "$2" "$url" 2>/dev/null; return
+  fi
+  host=$(_url_host "$url")
+  while (( hop++ < 6 )); do
+    : > "$2"   # curl leaves the file alone when the answer is empty
+    r=$(_fetch curl -s --retry 3 --connect-timeout 15 --max-time 300 -o "$2" -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null); rc=$?
+    [[ $rc == 60 || $rc == 77 ]] && return 5
+    (( rc == 0 )) || return "$rc"
+    code=${r%% *} next=${r#* }
+    case $code in
+      2??) return 0;;
+      301|302|303|307|308) ;;
+      *) echo "The server answered with HTTP code $code"; return 22;;
+    esac
+    : > "$2"
+    if ! _url_ok "${next%/}" || [[ $(_url_host "$next") != "$host" ]]; then
+      next=$(LC_ALL=C; printf '%s' "${next//[^[:print:]]/?}")
+      echo "Redirect refused: ${next:0:200}"
+      echo "Only https addresses on $host are followed. For another host, enter its https address as the portal."
+      return 47
+    fi
+    url=$next
+  done
+  echo "Too many redirects"
+  return 47
 }
+_url_host() { local u=${1#*://}; u=${u%%/*}; u=${u%%:*}; printf '%s' "${u,,}"; }
 # Download base URL of a portal: https://host[:port][/path], nothing else (no
 # user name, no query, no "..", no characters that mean something elsewhere).
 _url_ok() {
   local LC_ALL=C
   [[ $1 =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~+-]+)*$ && $1/ != */../* && $1/ != */./* ]]
 }
-# 3.0.0: file variant so the fetch can run under run_bg (spinner)
-fetch_page_to() { fetch_page "$1" > "$2"; }
 
 ##############  DOWNLOAD HELPER  ##############
 _ui_human() { numfmt --to=iec "$1" 2>/dev/null || echo "${1}B"; }
@@ -1806,7 +1832,7 @@ install_prepare() {
     # version
     step "Version"
     local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
-    run_bg "Fetching versions from $DL" fetch_page_to "$DL/" "$tmpf" \
+    run_bg "Fetching versions from $DL" fetch_page "$DL/" "$tmpf" \
       || { (( $? == 5 )) && _cert_hint; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
     page=$(<"$tmpf")
     local -a vers=()
@@ -1837,7 +1863,7 @@ install_prepare() {
     # installer list
     step "Installer files"
     local BASE_URL="$DL/$DL_VERSION"
-    run_bg "Scanning installers" fetch_page_to "$BASE_URL/" "$tmpf" \
+    run_bg "Scanning installers" fetch_page "$BASE_URL/" "$tmpf" \
       || { (( $? == 5 )) && _cert_hint; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
     page=$(<"$tmpf")
     local -a installers=()
