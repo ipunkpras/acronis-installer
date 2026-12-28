@@ -104,7 +104,23 @@ A local file whose name does not match this machine's architecture triggers a wa
 After a run, for troubleshooting, the tool copies the vendor log (`/var/log/trueimage-setup.log`) and any small `.log`/`.txt`/`.xml` files the installer left in the temp dir back into `~/acronis-installer/` as non-executable files owned by the invoking user. These copies are scanned and any registration token or password is replaced with `[removed]`; the token options-file itself is never copied.
 
 > 📄 Install log + downloaded installer copy + vendor log: `~/acronis-installer/` (per user); complete install log: `/var/log/acronis-install-*.log` (root)
-> ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C: that stops the installer halfway. Over SSH, start the tool in `tmux` or `screen`.
+> ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C: that stops the installer halfway.
+> 🔌 **Over SSH, start the tool in `tmux` or `screen`: a lost session stops the install.** See *Long installs over SSH* below.
+
+**Long installs over SSH:** when the connection drops, the tool stops the installer and cleans up, and a reinstall can then leave the machine without an agent. In `tmux` or `screen` the install goes on and you can come back to it:
+
+```bash
+tmux new -s acronis          # later: tmux attach -t acronis
+sudo ./installer-acronis.sh
+```
+
+Without them, use `cli` mode in a root shell (`sudo -i`) with `nohup` or `setsid`, which also outlive the session:
+
+```bash
+export ACRONIS_MODE=cli ACRONIS_TOKEN=XXXX-XXXX-XXXX
+nohup /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+# or: setsid /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+```
 
 ### Uninstall agent `(u)`
 Shows the service summary, then **one Yes/No confirmation**. Yes = **full removal**: agent, config, logs and registration.
@@ -349,7 +365,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
   * **What this does not cover:** see *How far a download can be trusted* below.
 * **Menu without input (H5)**: started without a terminal (cron, Ansible, a pipe, a closed SSH session, or `sudo` without `-E` that lost `ACRONIS_MODE=cli`), the menu printed itself forever. When the input ends, the tool now stops with a message and exit code 1. *Backup traffic debug* stops too. A question that nobody can answer counts as No, also where Yes is the default, and an install or reinstall whose questions are not all answered is cancelled before anything is changed.
 * **Ctrl-C during an install (H6)**: Ctrl-C, `kill` or a lost SSH session ended the tool, but the Acronis installer went on unseen as root. Now the tool stops it with everything it started, waits until all of it has ended (up to 60 s, then it is killed), saves the logs, and removes the private folder with the token file. The same goes for the uninstaller, `RegisterAgent`, *Collect sysinfo* and downloads.
-  * **An interrupted install is not undone.** Packages can be half installed (`dpkg --configure -a` or `rpm -Va` help to check), and an interrupted reinstall can leave the machine without an agent; the tool says so. Run it again to finish. Over SSH, start the tool in `tmux` or `screen`: a lost session used to let the install finish, now it stops it.
+  * **An interrupted install is not undone.** Packages can be half installed (`dpkg --configure -a` or `rpm -Va` help to check), and an interrupted reinstall can leave the machine without an agent; the tool says so. Run it again to finish. A lost SSH session now always stops the install, cleanly; before, it could also go on unseen or be cut off by the system. Over SSH, start the tool in `tmux` or `screen`, or use `nohup` or `setsid` in `cli` mode, see *Long installs over SSH*.
   * **Lock file:** the Acronis installer does not start while `/tmp/trueimage_inst.lock` exists. If the stopped installer left it behind, the tool removes it, but only when it holds the process number of the installer that this run started and that has ended. If a later install still says that the lock file is found, check that no installer is running (`pgrep -af 'AgentFor.*Linux'` prints nothing), then remove it: `sudo rm /tmp/trueimage_inst.lock`.
   * `kill -9` on the tool cannot be caught: the installer then goes on, as before. A signal during acropsh or the CVT port checker takes effect when that program ends (CVT: at most 5 minutes).
 * **Installer checked before use (H7)**: whatever the portal sent was run as root, even a web page, and *Reinstall* removed the working agent before the new installer had shown that it is usable. Now the private copy of every installer (download, local file, `ACRONIS_BIN`, also in `manual` mode) is checked before its first start: not empty, the file format of the Acronis Linux installer, complete according to the sizes it states itself, a Linux program inside with the MD5 that the file states, and made for this CPU. A file that fails is not run and not kept, and on *Reinstall* the current agent stays. *Reinstall* also asks (default No) before it removes the agent if the new installer does not answer a test start.
