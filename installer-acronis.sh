@@ -282,6 +282,20 @@ export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
 # (and the env that starts it) gets the others back, see _private_exec: what it
 # needs is not known.
 VENDOR_ENV=()
+# A proxy variable may only hold the address of a proxy. libproxy, which zypper
+# uses, also takes pac+file:... or wpad: from it, and then loads a script and
+# runs it as root. The value is not printed: it can hold a password.
+_re='^((https?|socks(4a?|5h?)?)://.+|([^/@[:space:]]+@)?(\[[0-9a-f:.%]+\]|[^][/@:[:space:]]+)(:[0-9]+)?/?)$'
+for _v in $(compgen -e); do
+  [[ ${_v,,} == *_proxy && ${_v,,} != no_proxy ]] || continue
+  _p=${!_v}; _p=${_p,,}
+  [[ -z $_p ]] && continue
+  if [[ $_p =~ (^|[[:space:],\;])(pac\+|wpad:) || ! $_p =~ $_re ]]; then
+    unset "$_v"
+    echo "Ignored $_v: only the address of an http, https or socks proxy is used" >&2
+  fi
+done
+unset _re _p
 for _v in $(compgen -e); do
   case $_v in
     LD_*|BASH_ENV|BASH_XTRACEFD|BASH_LOADABLES_PATH|ENV|CDPATH|GLOBIGNORE|POSIXLY_CORRECT|\

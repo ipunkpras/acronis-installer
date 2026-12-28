@@ -337,12 +337,12 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
   * **What a script cannot prevent with plain `su`**: things that happen before its first line. The file named in `BASH_ENV` runs, `SHELLOPTS=history` with `HISTFILE` and `HISTFILESIZE` shortens a file, and the root shell that `su` opens is itself started with your environment. `USER` and `SUDO_USER` also decide whose `~/acronis-installer/` is used. Use `sudo` or `su -` if you do not fully trust the account you start from.
 * **Shell options of the user (L-3)**: under plain `su`, a shell that exports `SHELLOPTS` with `allexport` made the tool pass the registration token on to helpers that run as your user, and `xtrace` printed it. Other options stopped or changed the tool. All options from `SHELLOPTS` and `BASHOPTS` are now set back to bash's defaults at the start, and the Acronis installer no longer gets these two variables.
 * **File modes (L-4)**: under plain `su` with a `umask` of `0`, the logs in `/var/log` and `~/acronis-installer/` could be changed by every local user. The tool now always uses `umask 022`, also for the Acronis installer, and no longer takes over yours. Logs made earlier keep their mode: `sudo chmod go-w /var/log/acronis-*.log`.
+* **Proxy variables (L-2)**: a value such as `http_proxy=pac+file:///...` or `wpad:` made root's `zypper` on Leap 16.0 load and run a proxy script that the user names. Proxy variables now only count if they are `http://`, `https://` or `socks…://` addresses, or just `host:port`. Any other value is dropped with a message, also for the Acronis installer.
 * Without a terminal, only `y` or `yes` now counts as Yes.
 
 **Known, not yet fixed (tracked separately):**
 
 * **H4** — the version list and the file list are fetched again *without* checking the certificate if the first try fails. Someone who controls the network or the proxy can therefore forge these lists, for example to make the tool install an older version. The `.bin` itself is downloaded with a certificate check from an `https` portal, so it still comes from the real server. Removing the retry belongs to H4.
-* **L-2** (Low) — *Effect:* root's `zypper` runs the JavaScript of a proxy script (PAC) that the user names, and reads that file as root. It can only choose a proxy; no code execution was found. *When:* openSUSE Leap 16.0, `sudo -E` or plain `su`, `unzip` missing, and a proxy variable such as `http_proxy=pac+file:///...`. *Fix planned with W1 / W2:* drop proxy values that start with `pac+` or `wpad:`.
 
 </details>
 
