@@ -682,9 +682,9 @@ run_bg() {
   local label=$1; shift
   local t0=$SECONDS rc pid out
   out=$(mktemp); CLEANUP_FILES+=("$out")
-  "$@" >"$out" 2>&1 & pid=$!
+  "$@" >"$out" 2>&1 & pid=$!; BG_PID=$pid
   spinner "$pid" "$label"
-  wait "$pid"; rc=$?
+  wait "$pid"; rc=$?; BG_PID=''
   if (( rc == 0 )); then
     printf '%s%s%s  %s %s%ds%s\n' "$GREEN" "$S_DONE" "$RESET" "$label" "$DIM" "$((SECONDS-t0))" "$RESET"
   else
@@ -705,12 +705,32 @@ pause() {
 
 # 3.0.0: files that must never outlive the script (token options-file,
 # askpass helper, staging dirs) — removed on ANY exit, Ctrl-C included
-CLEANUP_FILES=() BG_PID=''   # BG_PID: background helper that must not outlive us
+CLEANUP_FILES=() BG_PID=''   # BG_PID: background program that must not outlive us
+TTY_SAVE=''                  # terminal settings to restore (stty -g)
+STOP_WAIT=60                 # seconds a program gets to end by itself before it is killed
 LIVE_LOG='' LIVE_NAME=''     # log still being written, copied to the output folder on exit
 on_exit() {
-  local f
+  local f inst=${I_PID:-}
+  # The terminal may be gone (PIPE), and a second Ctrl-C must not cut this short
+  trap '' INT TERM HUP PIPE
+  [[ -n $TTY_SAVE ]] && stty "$TTY_SAVE" 2>/dev/null
   ui_cursor_show
-  [[ -n $BG_PID ]] && kill "$BG_PID" 2>/dev/null && wait "$BG_PID" 2>/dev/null
+  if [[ -n $inst ]]; then
+    warn "Stopping the installer ... (up to $STOP_WAIT s, please wait)"
+    _stop_tree "$inst"
+    sleep 0.3   # let the output pipe drain
+    log_msg "Interrupted: the installer was stopped, the install is not complete"
+    audit "install: interrupted, installer stopped"
+    _save_run_files
+    error "The installer was stopped, the install is NOT complete"
+    [[ ${REINSTALL:-0} == 2 ]] && ui_line "The old agent is already removed. Its config & registration are still on disk."
+    ui_line "Run it again when you are ready.${I_LOG_ROOT:+ Log: $I_LOG_ROOT}"
+  elif [[ ${REINSTALL:-0} == 2 && -n $BG_PID ]]; then
+    warn "Interrupted while the old agent was being removed: it may be partly removed"
+    ui_line "Its config & registration are kept. Run Reinstall or Install agent again."
+  fi
+  # download, component list, uninstaller, ...
+  if [[ -n $BG_PID ]]; then _stop_tree "$BG_PID"; wait "$BG_PID" 2>/dev/null; fi
   [[ -n ${I_LOG:-} ]] && _sync_log
   [[ -n $LIVE_LOG ]] && _publish "$LIVE_LOG" "$LIVE_NAME"
   for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
@@ -718,10 +738,67 @@ on_exit() {
     if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
     else rm -rf "$f"; fi
   done
-  for f in ${PRIVATE_DIRS[@]+"${PRIVATE_DIRS[@]}"}; do _drop_private "$f" "${I_PID:-}"; done
+  for f in ${PRIVATE_DIRS[@]+"${PRIVATE_DIRS[@]}"}; do _drop_private "$f" "$inst"; done
 }
+_interrupted() { trap '' INT TERM HUP PIPE; echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit "$1"; }
 trap on_exit EXIT
-trap 'echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit 130' INT TERM
+trap '_interrupted 130' INT TERM
+trap '_interrupted 129' HUP
+
+# Sets TREE to the given processes and everything they started, as pid:starttime
+# (a PID alone could be reused). Zombies do not count.
+_tree() {   # pid[:starttime]... -> TREE, every parent before its children
+  local f s p more=1
+  local -a a
+  local -A par=() id=() in=()
+  TREE=()
+  for f in /proc/[0-9]*/stat; do
+    { IFS= read -r s < "$f"; } 2>/dev/null || continue
+    p=${s%% *}
+    read -ra a <<< "${s##*) }"   # after the name: state ppid ... starttime = field 22
+    [[ ${#a[@]} -ge 20 && ${a[0]} != [ZX] ]] || continue
+    par[$p]=${a[1]} id[$p]=$p:${a[19]}
+  done
+  for f in "$@"; do
+    p=${f%%:*}; s=${id[$p]:-}
+    [[ -n $s && ( $f == "$p" || $f == "$s" ) && -z ${in[$p]:-} ]] && { in[$p]=1; TREE+=("$s"); }
+  done
+  while (( more )); do
+    more=0
+    for p in "${!par[@]}"; do
+      [[ -z ${in[$p]:-} && -n ${in[${par[$p]}]:-} ]] && { in[$p]=1; more=1; TREE+=("${id[$p]}"); }
+    done
+  done
+}
+# Ends a program and all it started. The Acronis wrapper is a shell: it acts on
+# TERM only after its child has ended, so every process gets the signal, parents
+# first: else the wrapper could go on with its next step when the child ends. What
+# starts later is probably its cleanup (rm of the lock file), so that gets 5 s
+# before its own TERM. What still runs after STOP_WAIT seconds is killed, the
+# first process last.
+_stop_tree() {   # pid
+  local t0=$SECONDS p first=1 known=("$1")
+  local -a TREE=()
+  local -A due=()   # when to send TERM, "sent" = done
+  while :; do
+    _tree "${known[@]}"
+    (( ${#TREE[@]} )) || return 0
+    for p in "${TREE[@]}"; do
+      [[ -n ${due[$p]:-} ]] || due[$p]=$(( first ? 0 : SECONDS + 5 ))
+    done
+    known=("${TREE[@]}") first=0
+    for p in "${TREE[@]}"; do
+      if (( SECONDS - t0 >= STOP_WAIT )); then
+        [[ ${p%%:*} == "$1" ]] && (( ${#TREE[@]} > 1 || SECONDS - t0 < STOP_WAIT + 3 )) && continue
+        kill -KILL "${p%%:*}" 2>/dev/null
+      elif [[ ${due[$p]} != sent && $SECONDS -ge ${due[$p]} ]]; then
+        due[$p]=sent; kill -TERM "${p%%:*}" 2>/dev/null; kill -CONT "${p%%:*}" 2>/dev/null
+      fi
+    done
+    (( SECONDS - t0 >= STOP_WAIT + 10 )) && return 1   # hangs in the kernel
+    sleep 0.2
+  done
+}
 
 # Trust checks for a local file that root is about to run. The output dir is
 # in the sudo user's home, so they can always rename it and put another one
@@ -869,6 +946,17 @@ _private_exec() {   # private-dir vendor|clean program [args]
     PATH=$SYS_PATH "$@"
 }
 _vendor_exec() { _private_exec "${I_RUN%/*}" vendor "$I_RUN" "$@"; }
+# The same on the terminal, for the Acronis wizard. It runs in the background of
+# this script (still in the foreground of the terminal), because bash acts on a
+# signal only after a foreground program has ended. trap -: Ctrl-C is ignored in
+# the background otherwise (bash 4.2 leaves it ignored; the script stops it then).
+_vendor_tty() {
+  local rc
+  [[ -t 0 ]] && TTY_SAVE=$(stty -g 2>/dev/null)
+  ( trap - INT QUIT; _vendor_exec "$@" ) <&0 & I_PID=$!
+  wait "$I_PID"; rc=$?; I_PID='' TTY_SAVE=''
+  return "$rc"
+}
 
 # Goes into the output folder and stays there: "." cannot be swapped any more.
 # It must be the real folder, not a link, and belong to root or the user. Sets
@@ -1731,7 +1819,11 @@ install_prepare() {
   if [[ $MODE == manual ]]; then
     ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
   else
-    mapfile -t comps < <(_vendor_exec --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+    # to a file, not through a pipe: a signal must find the program (BG_PID)
+    _vendor_exec --components-list > "${I_RUN%/*}/.components" 2>/dev/null & BG_PID=$!
+    wait "$BG_PID"; BG_PID=''
+    mapfile -t comps < <(grep -viE 'trueimage|permission denied' "${I_RUN%/*}/.components")
+    rm -f -- "${I_RUN%/*}/.components"
   fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
@@ -1822,11 +1914,13 @@ install_run() {
   if [[ $MODE == manual ]]; then
     # 2.9.2: the installer's TUI wizard needs a REAL terminal (no pipe)
     info "Starting the Acronis setup wizard ..."
-    ( _vendor_exec "${args[@]}" )
+    _vendor_tty "${args[@]}"
     rc=$?
   else
-    info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    _vendor_exec "${args[@]}" > >(_redact | tee -a "$I_LOG_ROOT" | ui_pipe) 2>&1 &
+    info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C: it stops the installer halfway."
+    # the log ignores the signals: it ends when the installer has ended. PIPE:
+    # with "| tee file", Ctrl-C ends that tee as well
+    _vendor_exec "${args[@]}" > >(trap '' INT TERM HUP PIPE; _redact | tee -a "$I_LOG_ROOT" | ui_pipe 2>/dev/null) 2>&1 &
     I_PID=$!
     local pid=$I_PID t0=$SECONDS last=$SECONDS el
     # poll every 1s, heartbeat line every 30s
@@ -2052,6 +2146,7 @@ reinstall_agent() {
   fi
 
   step "Remove agent (keep config)"
+  REINSTALL=2   # from here on the machine may have no agent
   run_bg "Uninstalling agent (--no-purge)" "$UNINSTALLER" -a --no-purge
   rc=$?
   audit "reinstall: uninstall --no-purge exit $rc"
@@ -3071,7 +3166,8 @@ help_topic() {
      _h_txt "${GREEN}${S_OK}${RESET} \"Install completed — agent vX is running\"" \
             "Log and installer: ~/acronis-installer/"
      _h_sec "Tips"
-     _h_tip "Do not press Ctrl-C while the installer runs." \
+     _h_tip "Do not press Ctrl-C while the installer runs: it stops it halfway." \
+            "Over SSH, start the tool in tmux or screen. A lost session stops it too." \
             "Skip the download: sudo cp the .bin to ~/acronis-installer/ first." \
             "  (a file that belongs to you: type yes to confirm)"
      ;;
@@ -3505,7 +3601,7 @@ manual_install() {
     audit "manual mode: direct .bin $BIN_HINT"
     I_SECRET=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
     _vlog_mark
-    ( _vendor_exec ); rc=$?
+    _vendor_tty; rc=$?
     _save_run_files
     drop_run_copy
     return "$rc"
