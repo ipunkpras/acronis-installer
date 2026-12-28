@@ -1392,7 +1392,7 @@ download() {
 #   install_run     — execute the .bin, verify, clean up
 # Reinstall runs prepare BEFORE removing the old agent, so a cancel or a
 # failed download never leaves the host without an agent.
-I_LOG='' I_LOG_ROOT='' I_LOG_POS=0 I_BIN='' I_RUN='' I_PID='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
+I_LOG='' I_LOG_ROOT='' I_LOG_POS=0 I_BIN='' I_RUN='' I_PID='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
 REINSTALL=0
 UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 
@@ -1423,12 +1423,12 @@ arch_pattern() {
 }
 
 # 3.1.0: agent installers already on this machine — ~/acronis-installer,
-# $TMP_DIR and the directory the script was started from. Never /tmp: any
-# local user can write there. Newest first, each folder once; tiny/partial
+# and the directory the script was started from. Never /tmp: any local user can
+# write there. Newest first, each folder once; tiny/partial
 # files (< 1 MB) are ignored. The caller checks every hit (_trusted_file).
 find_local_installers() {
   local d r seen='|'
-  for d in "$OUT_DIR" "${TMP_DIR:-}" "$PWD"; do
+  for d in "$OUT_DIR" "$PWD"; do
     [[ -n $d && -d $d ]] || continue
     r=$(readlink -f -- "$d")
     [[ $seen == *"|$r|"* ]] && continue
@@ -1444,8 +1444,8 @@ install_prepare() {
   I_LOG_POS=$(stat -c%s -- "$I_LOG_ROOT" 2>/dev/null) || I_LOG_POS=0
   drop_run_copy
   I_BIN='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
-  I_TMP=${TMP_DIR:-$OUT_DIR}
-  mkdir -p "$I_TMP"
+  # no TMP_DIR anymore: root made a folder at any path the user named in it
+  out_dir >/dev/null   # makes the folder again if it was deleted meanwhile
   STEP_N=0; STEP_TOTAL=0
   { echo "[$(date '+%F %T')] install started on $(hostname)" >> "/var/log/acronis-install-$(hostname)-$(date +%F).log"; } 2>/dev/null || true
   log_msg "=== Acronis Agent $( (( REINSTALL )) && echo Reinstall || echo Installation ) Started (mode $MODE) ==="
@@ -1667,8 +1667,8 @@ install_prepare() {
       ui_line "${DIM}calculating SHA-256 ...${RESET}"
       COPY_SHA=$(sha256sum < "$I_RUN"); COPY_SHA=${COPY_SHA%% *}
       log_msg "Download completed ($COPY_SIZE bytes, SHA-256 $COPY_SHA)"
-      I_BIN=$I_TMP/$name
-      _publish "$I_RUN" "$name" "$I_TMP" root || log_msg "No copy of the installer in $I_TMP"
+      I_BIN=$OUT_DIR/$name
+      _publish "$I_RUN" "$name" "$OUT_DIR" root || log_msg "No copy of the installer in $OUT_DIR"
     else
       error "Download failed (network / 404 / size mismatch)"
       log_msg "Download failed"
@@ -3351,7 +3351,7 @@ cleanup() {
   #    a secret on disk: always shredded, no question asked.
   #    Also in private folders, at any age, but never of a live session.
   _read0 toks < <(
-    { find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' -print0 2>/dev/null
+    { find "$OUT_DIR" -maxdepth 2 -type f -name '.token-optfile*' -print0 2>/dev/null
       find /var/lib -maxdepth 2 -type f -path '/var/lib/acronis-installer.*.??????/.token-optfile' 2>/dev/null \
         | while IFS= read -r f; do
             p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\0' "$f"
