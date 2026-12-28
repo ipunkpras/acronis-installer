@@ -1,5 +1,20 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
+
+# This block must stay first. Plain su keeps the exported functions and the PATH
+# of the user: a function named like a command, even like a builtin (readonly,
+# unset), would run as root instead of it. An assignment cannot be replaced, and
+# in posix mode bash looks for unset and set before it looks for functions. From
+# there on builtin is the real one and removes all the others.
+POSIXLY_CORRECT=1
+unset -f builtin
+builtin set +o posix
+builtin unset POSIXLY_CORRECT
+while IFS= builtin read -r _v; do builtin unset -f -- "$_v"; done < <(builtin compgen -A function)
+# The only PATH of this tool and of all it starts; exported below.
+SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=$SYS_PATH
+
 readonly VERSION="3.4.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
 # 3.4.0 — NEW menu item "l Collect service logs": Acronis service logs of
 #   a time range (24 h / 3 days / 7 days / all) from the KB 60371 log
@@ -240,6 +255,7 @@ set -uo pipefail
 # unset is safe for all of them. The Acronis installer does not get them back.
 unset HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT \
   TMOUT FUNCNEST BASH_COMPAT EXECIGNORE GLOBSORT PIPESTATUS
+export PATH   # not earlier: see the export of HISTFILESIZE above
 # The token stays a variable of this script, but no program started from here
 # inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
 export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
@@ -271,7 +287,6 @@ for _v in $(compgen -e); do
 done
 unset _v
 export HOME=/root   # ~/.rpmmacros and ~/.debconfrc can run commands too
-SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
@@ -304,6 +319,16 @@ UPDATED="Dec 2026"   # 2.9.4: month/year of the last tool update
 # permission errors at non-root users before this message appeared.
 # Not $EUID: bash takes it from the environment, and -ne would run a command in it.
 [[ $(PATH=$SYS_PATH id -u) == 0 ]] || { echo "Please run as root:  sudo $0"; exit 1; }
+# bash does not take over a function whose name or text it rejects, for example
+# apt-get in posix mode. It cannot remove it either, and a bash started from here
+# would take it over. No normal system has one, so stop.
+while IFS= read -r -d '' _v; do
+  [[ $_v == BASH_FUNC_*'=() {'* ]] || continue
+  echo "Not started: your environment holds a shell function that cannot be removed: $(printf '%q' "${_v%%=*}")"
+  echo "Start the tool with sudo, or with su - instead of su."
+  exit 1
+done < <(env -0)
+unset _v
 
 ##############  UI KIT (clack-style)  ##########
 # 3.0.0: one small prompt library — every screen of the tool is drawn with
