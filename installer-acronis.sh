@@ -11,6 +11,21 @@ unset -f builtin
 builtin set +o posix
 builtin unset POSIXLY_CORRECT
 while IFS= builtin read -r _v; do builtin unset -f -- "$_v"; done < <(builtin compgen -A function)
+# Plain su also keeps shell options that the user exported in SHELLOPTS and
+# BASHOPTS: allexport hands the token to every program, xtrace prints it, others
+# (errexit, noglob, nocasematch, xpg_echo, ...) change what the script does. Back
+# to the defaults: these two lists hold what bash 4.2 to 5.3 turns on itself.
+set +abefkmptuvxCEHPT +o history +o ignoreeof -hB
+# Posix mode turned inherit_errexit on. bash 4.2 does not know it, and even a hidden
+# error message makes bash open a translation file at a path taken from LANGUAGE.
+for _v in $(compgen -A shopt inherit_errexit) ${BASHOPTS//:/ }; do
+  case $_v in
+    login_shell|restricted_shell) ;;   # cannot be changed
+    checkwinsize|cmdhist|complete_fullquote|extquote|force_fignore|globasciiranges|globskipdots|\
+    hostcomplete|interactive_comments|patsub_replacement|progcomp|promptvars|sourcepath) ;;
+    *) shopt -u "$_v" 2>/dev/null;;
+  esac
+done
 # The only PATH of this tool and of all it starts; exported below.
 SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PATH=$SYS_PATH
@@ -281,7 +296,7 @@ for _v in $(compgen -e); do
     PATH|HOME|TERM|LANG|LC_*|_|\
     http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY|HTTP_PROXY) ;;
     TZ) export -n TZ;;   # back for the vendor in _private_exec
-    EUID|UID) export -n "${_v?}";;   # readonly, so unset fails; bash keeps the user's text in them
+    EUID|UID|SHELLOPTS|BASHOPTS) export -n "${_v?}";;   # readonly, so unset fails; bash keeps the user's text in them
     *) export -n "${_v?}"; VENDOR_ENV+=("$_v");;
   esac
 done
