@@ -1,5 +1,36 @@
 #!/bin/bash
 # Acronis Cyber Protect Agent Installer   •   dcloud.co.id
+
+# This block must stay first. Plain su keeps the exported functions and the PATH
+# of the user: a function named like a command, even like a builtin (readonly,
+# unset), would run as root instead of it. An assignment cannot be replaced, and
+# in posix mode bash looks for unset and set before it looks for functions. From
+# there on builtin is the real one and removes all the others.
+POSIXLY_CORRECT=1
+unset -f builtin
+builtin set +o posix
+builtin unset POSIXLY_CORRECT
+while IFS= builtin read -r _v; do builtin unset -f -- "$_v"; done < <(builtin compgen -A function)
+# Plain su also keeps shell options that the user exported in SHELLOPTS and
+# BASHOPTS: allexport hands the token to every program, xtrace prints it, others
+# (errexit, noglob, nocasematch, xpg_echo, ...) change what the script does. Back
+# to the defaults: these two lists hold what bash 4.2 to 5.3 turns on itself.
+set +abefkmptuvxCEHPT +o history +o ignoreeof -hB
+# Posix mode turned inherit_errexit on. bash 4.2 does not know it, and even a hidden
+# error message makes bash open a translation file at a path taken from LANGUAGE.
+for _v in $(compgen -A shopt inherit_errexit) ${BASHOPTS//:/ }; do
+  case $_v in
+    login_shell|restricted_shell) ;;   # cannot be changed
+    checkwinsize|cmdhist|complete_fullquote|extquote|force_fignore|globasciiranges|globskipdots|\
+    hostcomplete|interactive_comments|patsub_replacement|progcomp|promptvars|sourcepath) ;;
+    *) shopt -u "$_v" 2>/dev/null;;
+  esac
+done
+umask 022   # not the one of the user: with 0 everyone could change the logs
+# The only PATH of this tool and of all it starts; exported below.
+SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+PATH=$SYS_PATH
+
 readonly VERSION="3.4.0"   # Semantic Versioning: MAJOR.MINOR.PATCH
 # 3.4.0 — NEW menu item "l Collect service logs": Acronis service logs of
 #   a time range (24 h / 3 days / 7 days / all) from the KB 60371 log
@@ -240,6 +271,7 @@ set -uo pipefail
 # unset is safe for all of them. The Acronis installer does not get them back.
 unset HISTFILE HISTFILESIZE HISTSIZE HISTCONTROL HISTIGNORE HISTTIMEFORMAT \
   TMOUT FUNCNEST BASH_COMPAT EXECIGNORE GLOBSORT PIPESTATUS
+export PATH   # not earlier: see the export of HISTFILESIZE above
 # The token stays a variable of this script, but no program started from here
 # inherits it: some run as the invoking user, who can read /proc/<pid>/environ.
 export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
@@ -250,6 +282,20 @@ export -n ACRONIS_TOKEN I_TOKEN I_SECRET PASSWORD
 # (and the env that starts it) gets the others back, see _private_exec: what it
 # needs is not known.
 VENDOR_ENV=()
+# A proxy variable may only hold the address of a proxy. libproxy, which zypper
+# uses, also takes pac+file:... or wpad: from it, and then loads a script and
+# runs it as root. The value is not printed: it can hold a password.
+_re='^((https?|socks(4a?|5h?)?)://.+|([^/@[:space:]]+@)?(\[[0-9a-f:.%]+\]|[^][/@:[:space:]]+)(:[0-9]+)?/?)$'
+for _v in $(compgen -e); do
+  [[ ${_v,,} == *_proxy && ${_v,,} != no_proxy ]] || continue
+  _p=${!_v}; _p=${_p,,}
+  [[ -z $_p ]] && continue
+  if [[ $_p =~ (^|[[:space:],\;])(pac\+|wpad:) || ! $_p =~ $_re ]]; then
+    unset "$_v"
+    echo "Ignored $_v: only the address of an http, https or socks proxy is used" >&2
+  fi
+done
+unset _re _p
 for _v in $(compgen -e); do
   case $_v in
     LD_*|BASH_ENV|BASH_XTRACEFD|BASH_LOADABLES_PATH|ENV|CDPATH|GLOBIGNORE|POSIXLY_CORRECT|\
@@ -265,13 +311,12 @@ for _v in $(compgen -e); do
     PATH|HOME|TERM|LANG|LC_*|_|\
     http_proxy|https_proxy|HTTPS_PROXY|all_proxy|ALL_PROXY|no_proxy|NO_PROXY|HTTP_PROXY) ;;
     TZ) export -n TZ;;   # back for the vendor in _private_exec
-    EUID|UID) export -n "${_v?}";;   # readonly, so unset fails; bash keeps the user's text in them
+    EUID|UID|SHELLOPTS|BASHOPTS) export -n "${_v?}";;   # readonly, so unset fails; bash keeps the user's text in them
     *) export -n "${_v?}"; VENDOR_ENV+=("$_v");;
   esac
 done
 unset _v
 export HOME=/root   # ~/.rpmmacros and ~/.debconfrc can run commands too
-SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 ##############  COLOUR & THEME  ################
 # 2.5.2: ANSI-C quoting -> real ESC chars at definition time.
@@ -304,6 +349,16 @@ UPDATED="Dec 2026"   # 2.9.4: month/year of the last tool update
 # permission errors at non-root users before this message appeared.
 # Not $EUID: bash takes it from the environment, and -ne would run a command in it.
 [[ $(PATH=$SYS_PATH id -u) == 0 ]] || { echo "Please run as root:  sudo $0"; exit 1; }
+# bash does not take over a function whose name or text it rejects, for example
+# apt-get in posix mode. It cannot remove it either, and a bash started from here
+# would take it over. No normal system has one, so stop.
+while IFS= read -r -d '' _v; do
+  [[ $_v == BASH_FUNC_*'=() {'* ]] || continue
+  echo "Not started: your environment holds a shell function that cannot be removed: $(printf '%q' "${_v%%=*}")"
+  echo "Start the tool with sudo, or with su - instead of su."
+  exit 1
+done < <(env -0)
+unset _v
 
 ##############  UI KIT (clack-style)  ##########
 # 3.0.0: one small prompt library — every screen of the tool is drawn with
@@ -574,6 +629,18 @@ ui_confirm() {
   (( _cur == 0 )) && printf -v "$_var" y || printf -v "$_var" n
 }
 
+# ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
+#   For a question whose Yes runs a file as root: one key is not enough, it can
+#   come late from a key that was held down before. Without a terminal there is
+#   no such key, and y or yes counts, as in ui_confirm.
+ui_confirm_typed() {
+  local _out=$1 _q=$2 _a=''
+  if (( ! UI_TTY )); then ui_confirm "$_out" "$_q" n; return 0; fi
+  ui_text _a "$_q" "" 0 "type yes and press Enter to run it, anything else means No" || _a=''
+  _a=${_a//[[:space:]]/}
+  [[ ${_a,,} == yes ]] && printf -v "$_out" y || printf -v "$_out" n
+}
+
 ##############  UTILS  ########################
 # 3.0.0: same names/signatures as before — every call site now renders
 # clack-style without touching the logic around it.
@@ -635,10 +702,13 @@ pause() {
 # 3.0.0: files that must never outlive the script (token options-file,
 # askpass helper, staging dirs) — removed on ANY exit, Ctrl-C included
 CLEANUP_FILES=() BG_PID=''   # BG_PID: background helper that must not outlive us
+LIVE_LOG='' LIVE_NAME=''     # log still being written, copied to the output folder on exit
 on_exit() {
   local f
   ui_cursor_show
   [[ -n $BG_PID ]] && kill "$BG_PID" 2>/dev/null && wait "$BG_PID" 2>/dev/null
+  [[ -n ${I_LOG:-} ]] && _sync_log
+  [[ -n $LIVE_LOG ]] && _publish "$LIVE_LOG" "$LIVE_NAME"
   for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
     [[ -e $f ]] || continue
     if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
@@ -796,6 +866,18 @@ _private_exec() {   # private-dir vendor|clean program [args]
 }
 _vendor_exec() { _private_exec "${I_RUN%/*}" vendor "$I_RUN" "$@"; }
 
+# Goes into the output folder and stays there: "." cannot be swapped any more.
+# It must be the real folder, not a link, and belong to root or the user. Sets
+# o (owner) and m (mode) for the caller. Only for a subshell.
+_enter() {   # dir
+  local p
+  cd -P -- "$1" || return 1
+  p=$(readlink -f -- "$(dirname -- "$1")")
+  [[ $PWD == "${p%/}/$(basename -- "$1")" ]] || return 1
+  read -r o m < <(stat -c '%u %a' .)
+  [[ $o == 0 || $o == "$(_trust_uid)" ]]
+}
+
 # Copies a file into the output folder. The user controls that folder, so a
 # planted link, FIFO or hard link must never be followed or written to: the
 # copy is made under a new name and then renamed over the target. If the user
@@ -804,11 +886,7 @@ _vendor_exec() { _private_exec "${I_RUN%/*}" vendor "$I_RUN" "$@"; }
 _publish() {   # source name [dir] [root]
   local src=$1 name=$2 dir=${3:-$OUT_DIR} own=${4:-user} u=${SUDO_USER:-${USER:-root}}
   (
-    cd -P -- "$dir" || exit 1
-    # still the real folder, of root or the user? "." cannot be swapped anymore
-    [[ $PWD == "$(readlink -f -- "$(dirname -- "$dir")")/$(basename -- "$dir")" ]] || exit 1
-    read -r o m < <(stat -c '%u %a' .)
-    [[ $o == 0 || $o == "$(_trust_uid)" ]] || exit 1
+    _enter "$dir" || exit 1
     umask 022
     if [[ $own == user && $(_trust_uid) != 0 ]] && runuser -u "$u" -- test -w .; then
       exec runuser -u "$u" -- sh -c 'umask 022; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
@@ -824,6 +902,54 @@ _publish() {   # source name [dir] [root]
   ) </dev/null >/dev/null 2>&1 && return 0
   warn "Could not copy $name to $dir"
   return 1
+}
+
+# Appends stdin to a log in the output folder. Every write of root into that
+# folder goes through _publish, _append or _out_mkdir, never through a plain
+# redirection, which follows a planted link. Here too the user's own rights are
+# used, so a swapped name leads nowhere they could not write themselves. A link,
+# a FIFO or a log that belongs to root (older versions) is replaced by a file of
+# the user, with the old text of the log. The user can stop or block their own
+# process, hence the time limit.
+_append() {   # name
+  local u=${SUDO_USER:-${USER:-root}} o m rc
+  (
+    _enter "$OUT_DIR" || exit 1
+    if [[ $(_trust_uid) != 0 ]]; then
+      timeout -k 2 20 runuser -u "$u" -- sh -c '[ -w . ] || exit 3
+        umask 022
+        if [ -h "$1" ] || [ ! -f "$1" ] || [ ! -w "$1" ]; then
+          t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
+          if [ ! -h "$1" ] && [ -f "$1" ]; then
+            cat -- "$1" > "$t" || mv -fT -- "$1" "$1.old"
+          fi
+          chmod 644 "$t" && mv -fT -- "$t" "$1" || { rm -f -- "$t"; exit 1; }
+        fi
+        exec cat >> "$1"' _ "./$1"
+      rc=$?
+      (( rc == 3 )) || exit "$rc"
+    fi
+    # root may only write where nobody else can touch the entries
+    (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
+    [[ ! -L ./$1 ]] || exit 1
+    [[ ! -e ./$1 || "$(LC_ALL=C stat -c '%F %h' -- "./$1")" =~ ^regular\ (empty\ )?file\ 1$ ]] || exit 1
+    umask 022; cat >> "./$1"
+  ) >/dev/null 2>&1
+}
+
+# Makes a new folder of the user in the output folder. An existing name, also a
+# link, is an error.
+_out_mkdir() {   # name mode
+  local u=${SUDO_USER:-${USER:-root}} o m
+  (
+    _enter "$OUT_DIR" || exit 1
+    if [[ $(_trust_uid) != 0 ]] && runuser -u "$u" -- test -w .; then
+      exec runuser -u "$u" -- mkdir -m "$2" -- "./$1"
+    fi
+    (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
+    mkdir -m "$2" -- "./$1" || exit 1
+    [[ $(_trust_uid) == 0 ]] || chown -h -- "$(_trust_uid):$(id -g -- "$u")" "./$1"
+  ) </dev/null >/dev/null 2>&1
 }
 
 # stdin -> stdout without tokens and passwords: the value in I_SECRET, what
@@ -937,9 +1063,9 @@ _redact() {
   done
 }
 
-# Forget keys typed before a question, until none came for 0.2 s. That covers
-# a held key once it repeats, not one pressed so late that its repeat starts
-# after the question. Depends on stdin only: the output may be piped (| tee).
+# Forget keys typed before a question, until none came for 0.2 s. A key that
+# repeats more slowly gets through, so the question also needs a typed yes
+# (ui_confirm_typed). Depends on stdin only: the output may be piped (| tee).
 # A failed read can also be a typed Ctrl-D, so go on until the read really
 # timed out (status > 128).
 _drain_keys() {
@@ -984,7 +1110,7 @@ _trusted_copy() {   # file root|ask|always OUTVAR [allow_sticky]
     ui_line "size     $(_ui_human "$TRUST_SIZE") ($TRUST_SIZE bytes)"
     ui_line "SHA-256  $_sha"
     _drain_keys   # a key pressed during the checksum is not an answer
-    ui_confirm _ok "Run this file as root?" n
+    ui_confirm_typed _ok "Run this file as root?"
     if [[ $_ok != y ]]; then exec 9<&-; _no "not confirmed"; return 2; fi
     audit "confirmed: $_src owner=$TRUST_UID sha256=$_sha"
   fi
@@ -1009,8 +1135,9 @@ trust_hint() {
 # 2.4.0: persistent audit trail — every action + result lands in one log
 AUDIT_LOG="/var/log/acronis-tools-$(hostname).log"   # root copy (2.5.1)
 audit() {
-  echo "[$(date '+%F %T')] $*" >> "$AUDIT_LOG"
-  [[ -n ${OUT_DIR:-} && -d $OUT_DIR ]] && echo "[$(date '+%F %T')] $*" >> "$OUT_DIR/audit.log"
+  local l; l="[$(date '+%F %T')] $*"
+  echo "$l" >> "$AUDIT_LOG"
+  [[ -n ${OUT_DIR:-} && -d $OUT_DIR ]] && echo "$l" | _append audit.log
   return 0
 }
 
@@ -1039,7 +1166,7 @@ out_dir() {
   if [[ ! -e $OUT_DIR && ! -L $OUT_DIR ]]; then
     # made with the user's rights: a chown by root could hit something else
     { [[ $(_trust_uid) != 0 ]] && runuser -u "$ru" -- mkdir -m 755 -- "$OUT_DIR" </dev/null >/dev/null 2>&1; } \
-      || { mkdir -p "$OUT_DIR"; chmod 755 "$OUT_DIR" 2>/dev/null; }
+      || { mkdir -p -- "$rh"; mkdir -m 755 -- "$OUT_DIR"; } 2>/dev/null   # no chmod: it follows a planted link
   fi
   echo "$OUT_DIR"
 }
@@ -1277,7 +1404,7 @@ download() {
 #   install_run     — execute the .bin, verify, clean up
 # Reinstall runs prepare BEFORE removing the old agent, so a cancel or a
 # failed download never leaves the host without an agent.
-I_LOG='' I_BIN='' I_RUN='' I_PID='' I_TMP='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
+I_LOG='' I_LOG_ROOT='' I_LOG_POS=0 I_BIN='' I_RUN='' I_PID='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
 REINSTALL=0
 UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 
@@ -1285,7 +1412,17 @@ UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 # executed: the copy or the download in the private folder.
 drop_run_copy() { [[ -n $I_RUN && $I_RUN != "$I_BIN" ]] && _drop_private "${I_RUN%/*}" "$I_PID"; I_RUN=''; return 0; }
 
-log_msg() { [[ -n $I_LOG ]] && echo -e "[$(date '+%F %T')] $*" >> "$I_LOG"; return 0; }
+# The install log is written to I_LOG_ROOT in /var/log, which only root can read.
+# I_LOG in the output folder is the copy for the user: _sync_log adds what is new.
+_sync_log() {
+  local n
+  [[ -n $I_LOG ]] || return 0
+  n=$(stat -c%s -- "$I_LOG_ROOT" 2>/dev/null) || return 0
+  (( n > I_LOG_POS )) || return 0
+  tail -c "+$((I_LOG_POS + 1))" -- "$I_LOG_ROOT" | head -c "$((n - I_LOG_POS))" | _append "${I_LOG##*/}" || return 1
+  I_LOG_POS=$n
+}
+log_msg() { [[ -n $I_LOG ]] && { echo -e "[$(date '+%F %T')] $*" >> "$I_LOG_ROOT"; _sync_log; }; return 0; }
 
 # grep -E pattern of the Linux installer that matches this CPU (2.4.3)
 arch_pattern() {
@@ -1298,12 +1435,12 @@ arch_pattern() {
 }
 
 # 3.1.0: agent installers already on this machine — ~/acronis-installer,
-# $TMP_DIR and the directory the script was started from. Never /tmp: any
-# local user can write there. Newest first, each folder once; tiny/partial
+# and the directory the script was started from. Never /tmp: any local user can
+# write there. Newest first, each folder once; tiny/partial
 # files (< 1 MB) are ignored. The caller checks every hit (_trusted_file).
 find_local_installers() {
   local d r seen='|'
-  for d in "$OUT_DIR" "${TMP_DIR:-}" "$PWD"; do
+  for d in "$OUT_DIR" "$PWD"; do
     [[ -n $d && -d $d ]] || continue
     r=$(readlink -f -- "$d")
     [[ $seen == *"|$r|"* ]] && continue
@@ -1314,10 +1451,13 @@ find_local_installers() {
 
 install_prepare() {
   I_LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
+  I_LOG_ROOT="/var/log/$(basename -- "$I_LOG" .log)-$$.log"
+  ( umask 077; : >> "$I_LOG_ROOT" )
+  I_LOG_POS=$(stat -c%s -- "$I_LOG_ROOT" 2>/dev/null) || I_LOG_POS=0
   drop_run_copy
   I_BIN='' I_RAIN='' I_TOKEN='' I_COMP_ARG='' I_DBG_ARG='' I_FROM_LOCAL=0
-  I_TMP=${TMP_DIR:-$OUT_DIR}
-  mkdir -p "$I_TMP"
+  # no TMP_DIR anymore: root made a folder at any path the user named in it
+  out_dir >/dev/null   # makes the folder again if it was deleted meanwhile
   STEP_N=0; STEP_TOTAL=0
   { echo "[$(date '+%F %T')] install started on $(hostname)" >> "/var/log/acronis-install-$(hostname)-$(date +%F).log"; } 2>/dev/null || true
   log_msg "=== Acronis Agent $( (( REINSTALL )) && echo Reinstall || echo Installation ) Started (mode $MODE) ==="
@@ -1539,8 +1679,8 @@ install_prepare() {
       ui_line "${DIM}calculating SHA-256 ...${RESET}"
       COPY_SHA=$(sha256sum < "$I_RUN"); COPY_SHA=${COPY_SHA%% *}
       log_msg "Download completed ($COPY_SIZE bytes, SHA-256 $COPY_SHA)"
-      I_BIN=$I_TMP/$name
-      _publish "$I_RUN" "$name" "$I_TMP" root || log_msg "No copy of the installer in $I_TMP"
+      I_BIN=$OUT_DIR/$name
+      _publish "$I_RUN" "$name" "$OUT_DIR" root || log_msg "No copy of the installer in $OUT_DIR"
     else
       error "Download failed (network / 404 / size mismatch)"
       log_msg "Download failed"
@@ -1666,20 +1806,21 @@ install_run() {
     rc=$?
   else
     info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    _vendor_exec "${args[@]}" > >(_redact | tee -a "$I_LOG" | ui_pipe) 2>&1 &
+    _vendor_exec "${args[@]}" > >(_redact | tee -a "$I_LOG_ROOT" | ui_pipe) 2>&1 &
     I_PID=$!
     local pid=$I_PID t0=$SECONDS last=$SECONDS el
     # poll every 1s, heartbeat line every 30s
     while kill -0 "$pid" 2>/dev/null; do
       sleep 1
       if (( SECONDS - last >= 30 )) && kill -0 "$pid" 2>/dev/null; then
-        last=$SECONDS; el=$((SECONDS-t0))
+        last=$SECONDS; el=$((SECONDS-t0)); _sync_log
         _ui_sym "$MAGENTA" "${S_SPIN[0]}" "installer running ${DIM}$((el/60))m$((el%60))s (APT phase can take 10-30 min)${RESET}"
       fi
     done
     wait "$pid"
     rc=$?
     sleep 0.3   # let the output pipe drain before the verdict
+    _sync_log || warn "The install log could not be copied to $OUT_DIR"$'\n'"It is in $I_LOG_ROOT"
   fi
   I_PID=''
   if [[ -f $OPTFILE ]]; then
@@ -2144,8 +2285,9 @@ collect_sysinfo() {
     fi
     if [[ -n $newest ]]; then
       dest="$OUT_DIR/$report"
-      mkdir -p "$dest"
-      if cp -f "$newest" "$dest/"; then
+      # the copy is 644: if the report itself is not for everyone, the folder is not either
+      if _out_mkdir "$report" "$( (( 8#$(stat -c %a -- "$newest") & 4 )) && echo 755 || echo 700 )" \
+         && _publish "$newest" "$(basename "$newest")" "$dest"; then
         success "Report saved: $dest/$(basename "$newest")"
         pause; return 0
       fi
@@ -2159,16 +2301,23 @@ collect_sysinfo() {
 
   # method 2: old agents / acrocmd
   if command -v acrocmd >/dev/null 2>&1; then
-    local loc="$OUT_DIR/$report"
+    # acrocmd writes to a path, so to a private folder; the user gets a copy
+    local w loc
+    _private_dir w || { error "Not started: $TRUST_WHY"; pause; return 1; }
+    loc="$w/$report"
     ui_line "${DIM}method: acrocmd sysinfo (older agents)${RESET}"
     run_bg "Collecting system report" bash -c 'exec "$1" sysinfo --loc="$2" >/dev/null 2>&1' _ acrocmd "$loc"
     rc=$?
-    if [[ -e $loc ]]; then
-      success "Report saved: $loc"
-    else
-      warn "Report file not found at $loc (exit $rc)"
+    if [[ -d $loc ]]; then tar -czf "$loc.tar.gz" -C "$w" "$report" 2>/dev/null; loc+=.tar.gz; fi
+    if [[ ! -e $loc ]]; then
+      warn "No report was written (exit $rc)"
       (( rc == 0 )) && rc=1
+    elif _publish "$loc" "${loc##*/}"; then
+      success "Report saved: $OUT_DIR/${loc##*/}"
+    else
+      rc=1
     fi
+    _drop_private "$w"
     pause
     return "$rc"
   fi
@@ -2305,8 +2454,9 @@ collect_service_logs() {
   ui_line "${GREEN}${S_CHECK}${RESET} system: OS, disk, memory, time sync, portal reachability"
 
   # 2e. this tool's own logs (never the token options-file)
-  find "$OUT_DIR" -maxdepth 1 -type f \( -name 'acronis-install-*.log' -o -name 'audit.log' \) \
-       -exec cp -p {} "$S/tool/" \; 2>/dev/null
+  # -d: a log swapped for a link after find saw it must not be followed
+  ( _enter "$OUT_DIR" && find . -maxdepth 1 -type f -links 1 \( -name 'acronis-install-*.log' -o -name 'audit.log' \) \
+       -exec cp -dp -- {} "$S/tool/" \; ) 2>/dev/null
   ui_line "${GREEN}${S_CHECK}${RESET} tool: install logs + audit log"
 
   # 3. anomaly summary
@@ -2363,9 +2513,10 @@ collect_service_logs() {
   # 4. package
   step "Package"
   bundle="$OUT_DIR/$name.tar.gz"
-  if tar -czf "$bundle" -C "$stage" "$name" 2>/dev/null; then
+  if tar -czf "$stage/bundle.tar.gz" -C "$stage" "$name" 2>/dev/null \
+     && _publish "$stage/bundle.tar.gz" "$name.tar.gz"; then
+    sz=$(du -h "$stage/bundle.tar.gz" 2>/dev/null | cut -f1)
     rm -rf "$stage"
-    sz=$(du -h "$bundle" 2>/dev/null | cut -f1)
     ui_line "${GREEN}${S_CHECK}${RESET} $bundle ${DIM}($sz, SUMMARY.txt inside)${RESET}"
     audit "service logs: $bundle files=$n_files findings=$n_find range=${days:-all}d"
     ui_bar
@@ -2553,7 +2704,8 @@ agent_conns() {
 }
 
 run_backup_traffic_debug() {
-  local output_file="$OUT_DIR/backup_traffic_$(hostname)_$(date +%F).log"
+  local name; name="backup_traffic_$(hostname)_$(date +%F).log"
+  local output_file   # private while it is written, copied to the output folder at the end
   local iface rx0 tx0 rx1 tx1 rate_rx rate_tx cum_rx cum_tx line stopkey
   local samples=0 idle=0 nconn=0 maxconn=0 portal_ips verdict conns peer proc avg_tx
   cum_rx=0; cum_tx=0
@@ -2562,8 +2714,11 @@ run_backup_traffic_debug() {
   [[ -z $iface ]] && { error "No default route — cannot pick the NIC"; pause; return 1; }
   portal_ips=$(getent hosts "$PORTAL_HOST" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ')
 
+  output_file=$(mktemp) || { error "Cannot create a temp file"; pause; return 1; }
+  CLEANUP_FILES+=("$output_file"); LIVE_LOG=$output_file LIVE_NAME=$name
+
   info "Live RX/TX on NIC ${BOLD}$iface${RESET}"
-  ui_line "${DIM}log: $output_file${RESET}"
+  ui_line "${DIM}log: $OUT_DIR/$name (written when you stop)${RESET}"
 
   # phase 1: agent-to-cloud connection snapshot
   conns=$(agent_conns "$portal_ips")
@@ -2636,7 +2791,10 @@ run_backup_traffic_debug() {
     echo "Portal IPs: ${portal_ips:-unresolved}"
     echo "Samples: $samples"
   } >> "$output_file"
-  ui_line "${DIM}portal IPs: ${portal_ips:-unresolved} ${S_DOT} samples: $samples ${S_DOT} log: $output_file${RESET}"
+  LIVE_LOG=''
+  _publish "$output_file" "$name"
+  rm -f -- "$output_file"
+  ui_line "${DIM}portal IPs: ${portal_ips:-unresolved} ${S_DOT} samples: $samples ${S_DOT} log: $OUT_DIR/$name${RESET}"
   pause
   return 0
 }
@@ -2750,7 +2908,7 @@ run_acropsh() {
       ui_line "${DIM}and run this item again.${RESET}"
       pause; return 1
     fi
-    # A manual zip is checked like a local installer and always needs a Yes.
+    # A manual zip is checked like a local installer and always needs a typed yes.
     info "Found a manually saved $zip_file"
     _trusted_copy "$zip_file" always zip_file; code=$?
     if (( code == 2 )); then
@@ -2893,7 +3051,7 @@ help_topic() {
      _h_sec "Tips"
      _h_tip "Do not press Ctrl-C while the installer runs." \
             "Skip the download: sudo cp the .bin to ~/acronis-installer/ first." \
-            "  (a file that belongs to you needs an extra Yes)"
+            "  (a file that belongs to you: type yes to confirm)"
      ;;
   u) _h_page "Uninstall agent" u
      _h_sec "What it does";   _h_txt "Removes the agent COMPLETELY: program, config, logs and registration."
@@ -2977,7 +3135,7 @@ help_topic() {
             "Report: ~/acronis-installer/*-service_summary.html (readable over SFTP)"
      _h_sec "Tips"
      _h_tip "Download blocked? Get the zip in a browser, sudo cp it to" \
-            "  ~/acronis-installer/acropsh.zip, run this again, answer Yes."
+            "  ~/acronis-installer/acropsh.zip, run this again, type yes."
      ;;
   c) _h_page "CVT port checker" c
      _h_sec "What it does";   _h_txt "Tests every network port the agent needs to reach the portal."
@@ -3139,6 +3297,35 @@ show_help() {
 }
 
 ##############  CLEANUP  ######################
+# Overwrites and removes a leftover token file. shred follows links, and the
+# name can be swapped after find saw it. So shred gets the open file that
+# _trust_open checked (regular, one link, of root or the user), never the name.
+# Anything else is only unlinked. rm does not follow a link.
+_shred_token() {   # file
+  local rc=1
+  TRUST_WHY=''
+  if command -v shred >/dev/null 2>&1 && _trust_open "$1"; then
+    shred /proc/self/fd/9 2>/dev/null; rc=$?
+    exec 9<&-
+  fi
+  _rm_item "$1" && return "$rc"
+}
+# Removes one item. In the output folder relative to the real, checked folder:
+# the folder itself could have been swapped for a link to another one.
+_rm_item() {   # path
+  if [[ $1 == "$OUT_DIR"/* && ${1#"$OUT_DIR"/} != */* ]]; then
+    ( _enter "$OUT_DIR" && rm -rf -- "./${1##*/}" ) 2>/dev/null
+  else
+    rm -rf -- "$1" 2>/dev/null
+  fi
+}
+_show_path() { local f=${1/#$HOME/\~}; [[ $f == *[[:cntrl:]]* ]] && f=$(printf '%q' "$f"); printf '%s' "$f"; }
+# NUL-separated stdin -> array. mapfile -d is missing in bash 4.2.
+_read0() {   # ARRAY
+  local _l _n=0
+  while IFS= read -r -d '' _l; do printf -v "$1[$_n]" '%s' "$_l"; _n=$(( _n + 1 )); done
+}
+
 cleanup() {
   # 3.2.1: preview + confirm. Before, it deleted at once — including the
   # installer .bin the user chose to KEEP (breaks the local-installer reuse
@@ -3151,42 +3338,52 @@ cleanup() {
 
   # 1. tool leftovers: ~/acronis-installer (files + temp folders), and the
   #    legacy /tmp locations of older versions (files only, narrow names)
-  mapfile -t junk < <(
+  #    NUL-separated: a line break in a name would add an item of its own,
+  #    which root would remove in the current folder.
+  _read0 junk < <(
     { set -f
-      find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) 2>/dev/null
-      find /tmp -maxdepth 1 -type f \( $pat \) 2>/dev/null
-      find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) 2>/dev/null
-      find "$OUT_DIR" -maxdepth 1 \( -name '.cvt_in.*' -o -name '.acronis-part.*' \) 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 -type f \( $pat \) -print0 2>/dev/null
+      find /tmp -maxdepth 1 -type f \( $pat \) -print0 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 -type d \( -name installer-tmp -o -name cvt_tool -o -name 'acropsh_x_*' \) -print0 2>/dev/null
+      find "$OUT_DIR" -maxdepth 1 \( -name '.cvt_in.*' -o -name '.acronis-part.*' \) -print0 2>/dev/null
       # private copies left by kill -9: older than an hour, not in use, and
       # the session that made them (PID in the name) is gone
       find /var/lib -maxdepth 1 -type d -name 'acronis-installer.*.??????' -mmin +60 2>/dev/null \
         | while IFS= read -r f; do
-            p=${f%.*}; _alive "${p##*.}" || _private_busy "$f" || printf '%s\n' "$f"
+            p=${f%.*}; _alive "${p##*.}" || _private_busy "$f" || printf '%s\0' "$f"
           done
-    } | sort -u)
+    } | sort -zu)
   # 2. installer files — kept on purpose for reuse, so asked separately.
   #    /tmp is included because 2.x downloaded there; default answer is No,
   #    so a file the user put there is never deleted without a Yes.
-  mapfile -t bins < <(find "$OUT_DIR" /tmp -maxdepth 1 -type f -name 'CyberProtect_AgentFor*.bin' 2>/dev/null | sort -u)
+  _read0 bins < <(find "$OUT_DIR" /tmp -maxdepth 1 -type f -name 'CyberProtect_AgentFor*.bin' -print0 2>/dev/null | sort -zu)
 
   # 0. a registration-token options-file left by an interrupted install
   #    (normally shredded at the end of the install or by the EXIT trap) is
   #    a secret on disk: always shredded, no question asked.
   #    Also in private folders, at any age, but never of a live session.
-  mapfile -t toks < <(
-    { find "$OUT_DIR" "${TMP_DIR:-$OUT_DIR}" -maxdepth 2 -type f -name '.token-optfile*' 2>/dev/null
+  _read0 toks < <(
+    { find "$OUT_DIR" -maxdepth 2 -type f -name '.token-optfile*' -print0 2>/dev/null
       find /var/lib -maxdepth 2 -type f -path '/var/lib/acronis-installer.*.??????/.token-optfile' 2>/dev/null \
         | while IFS= read -r f; do
-            p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\n' "$f"
+            p=${f%/*}; p=${p%.*}; _alive "${p##*.}" || _private_busy "${f%/*}" || printf '%s\0' "$f"
           done
-    } | sort -u)
+    } | sort -zu)
 
-  _cl_size() { du -sb "$1" 2>/dev/null | awk '{print $1}' || du -sk "$1" 2>/dev/null | awk '{print $1 * 1024}'; }
+  # Only ever a number: du also prints the name, and what comes after a line
+  # break in it would be calculated, so a command in it would run.
+  _cl_size() {
+    local n
+    n=$(du -sb -- "$1" 2>/dev/null | awk 'NR == 1 {print $1}')
+    [[ $n =~ ^[0-9]+$ ]] || n=$(du -sk -- "$1" 2>/dev/null | awk 'NR == 1 {print $1 * 1024}')
+    [[ $n =~ ^[0-9]+$ ]] && echo "$n" || echo 0
+  }
 
   ui_section "Clean artifacts" "~/acronis-installer + legacy /tmp"
   for f in ${toks[@]+"${toks[@]}"}; do
-    if command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"; else rm -f "$f"; fi
-    [[ -e $f ]] || tok_done=$((tok_done + 1))
+    if _shred_token "$f"; then tok_done=$((tok_done + 1))
+    elif [[ -e $f || -L $f ]]; then warn "Could not remove $(_show_path "$f")"
+    else warn "Removed without overwriting it: $(_show_path "$f")${TRUST_WHY:+ ($TRUST_WHY)}"; fi
   done
   (( tok_done )) && ui_line "${YELLOW}${S_WARN}${RESET} shredded $tok_done leftover registration-token file(s) from an interrupted install"
   if (( ${#junk[@]} == 0 && ${#bins[@]} == 0 )); then
@@ -3201,7 +3398,7 @@ cleanup() {
     ui_line "${BOLD}Leftovers${RESET} ${DIM}(logs, downloads, temp folders)${RESET}"
     for f in "${junk[@]}"; do
       sz=$(_cl_size "$f"); total=$((total + ${sz:-0}))
-      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  ${f/#$HOME/\~}$([[ -d $f ]] && echo /)"
+      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  $(_show_path "$f")$([[ -d $f ]] && echo /)"
     done
     ui_line "  ${DIM}$(printf '%8s' "$(_ui_human "$total")")  total, ${#junk[@]} item(s)${RESET}"
   fi
@@ -3209,7 +3406,7 @@ cleanup() {
     ui_line "${BOLD}Installer files${RESET} ${DIM}(kept for reuse by Install / Reinstall)${RESET}"
     for f in "${bins[@]}"; do
       sz=$(_cl_size "$f"); bin_total=$((bin_total + ${sz:-0}))
-      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  ${f/#$HOME/\~}"
+      ui_line "  $(printf '%8s' "$(_ui_human "${sz:-0}")")  $(_show_path "$f")"
     done
   fi
 
@@ -3234,11 +3431,11 @@ cleanup() {
   local ok=0 failed=0
   for f in "${all[@]}"; do
     sz=$(_cl_size "$f")
-    rm -rf -- "$f" 2>/dev/null
+    _rm_item "$f"
     if [[ -e $f || -p $f ]]; then
-      failed=$((failed + 1)); ui_line "${RED}${S_CROSS}${RESET} could not remove ${f/#$HOME/\~}"
+      failed=$((failed + 1)); ui_line "${RED}${S_CROSS}${RESET} could not remove $(_show_path "$f")"
     else
-      ok=$((ok + 1)); freed=$((freed + ${sz:-0})); ui_line "${DIM}${S_CHECK} removed ${f/#$HOME/\~}${RESET}"
+      ok=$((ok + 1)); freed=$((freed + ${sz:-0})); ui_line "${DIM}${S_CHECK} removed $(_show_path "$f")${RESET}"
     fi
   done
   (( ${#bins[@]} && ! del_bins )) && ui_line "${DIM}installer kept: ${#bins[@]} file(s)${RESET}"
