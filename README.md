@@ -103,7 +103,7 @@ A local file whose name does not match this machine's architecture triggers a wa
 
 After a run, for troubleshooting, the tool copies the vendor log (`/var/log/trueimage-setup.log`) and any small `.log`/`.txt`/`.xml` files the installer left in the temp dir back into `~/acronis-installer/` as non-executable files owned by the invoking user. These copies are scanned and any registration token or password is replaced with `[removed]`; the token options-file itself is never copied.
 
-> 📄 Install log + downloaded installer copy + vendor log: `~/acronis-installer/` (per user)
+> 📄 Install log + downloaded installer copy + vendor log: `~/acronis-installer/` (per user); complete install log: `/var/log/acronis-install-*.log` (root)
 > ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C.
 
 ### Uninstall agent `(u)`
@@ -327,12 +327,16 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **Copied logs, long lines (R-2)**: one long line, such as a large XML file without line breaks, could stall the tool for a minute or more after the installer had ended. A line over 4096 bytes that contains a word like `token` or `password` is now replaced by `[line of N bytes removed: ...]`; the original stays in `/var/log/trueimage-setup.log` if it came from there. Long lines without such a word are still copied byte for byte.
 * **CentOS 7**: the installer's small temporary `.log`, `.txt` and `.xml` files (at most 20) are now copied to `~/acronis-installer/` there too. Before, the copy silently did nothing, because its `head` has no `-z`.
 * **Certificate errors (R-4)**: if a download fails because the server's certificate is not trusted, the tool now says so and that a private CA belongs in the system's trust store. Before, it only said *Download failed*.
+* **Files root writes into your folder (W1)**: root wrote `audit.log`, the install log, the traffic log, the service-log bundle and the sysinfo report into `~/acronis-installer/` by name. A symlink planted there under such a name made root append to or overwrite any file. Root no longer opens files there itself: every write is done with the rights of the user who owns the folder, or, if the folder belongs to root, only when nobody else can change it. A planted link, FIFO or hard link is replaced by a normal file. What changes for you:
+  * These files now belong to you, not to root. An old `audit.log` of root is taken over with its text; one that you cannot read is kept as `audit.log.old`.
+  * The install log is written to `/var/log/acronis-install-<host>-<date>-<PID>.log` (readable by root only) and copied to `~/acronis-installer/` as it grows, about every 30 s while the installer runs. If you stop the tool while the installer goes on, only the file in `/var/log` gets the rest.
+  * The log of *Backup traffic debug* appears in the folder when you stop the monitor, also with Ctrl-C.
+  * If `~/acronis-installer` is a symlink, or a group or others can write to a folder that belongs to root, nothing is written there; the logs in `/var/log` are complete.
 * Without a terminal, only `y` or `yes` now counts as Yes.
 
 **Known, not yet fixed (tracked separately):**
 
 * **H4** — the version list and the file list are fetched again *without* checking the certificate if the first try fails. Someone who controls the network or the proxy can therefore forge these lists, for example to make the tool install an older version. The `.bin` itself is downloaded with a certificate check from an `https` portal, so it still comes from the real server. Removing the retry belongs to H4.
-* **W1** — when copying its *own* logs (`audit.log`, install logs) into `~/acronis-installer/`, root still follows a symlink the invoking user may have planted there, so it can be made to append to a file outside the workspace. The new `_publish` path (vendor log, reports, installer text) is not affected. Fix planned.
 * **W2** — under plain `su` the invoking user's `PATH` is kept, so commands the script runs before it sets its own `PATH` resolve against user-writable directories. Other settings that bash reads before the first line, such as `BASH_ENV` or `SHELLOPTS`, are out of the script's reach there. The installer/acropsh/CVT execution itself now uses a fixed `PATH`; a script-wide fix is planned.
 * **L-2** (Low) — *Effect:* root's `zypper` runs the JavaScript of a proxy script (PAC) that the user names, and reads that file as root. It can only choose a proxy; no code execution was found. *When:* openSUSE Leap 16.0, `sudo -E` or plain `su`, `unzip` missing, and a proxy variable such as `http_proxy=pac+file:///...`. *Fix planned with W1 / W2:* drop proxy values that start with `pac+` or `wpad:`.
 * **L-3** (Low) — *Effect:* the registration token and the password are exported again, so the helpers that run as the user can show them. *When:* plain `su` only, and the user's shell exports `SHELLOPTS` with `allexport`. *Fix planned with W1 / W2:* `set +a +x` before the first assignment.
