@@ -1049,14 +1049,19 @@ _vendor_tty() {
   return "$rc"
 }
 
-# Goes into the output folder and stays there: "." cannot be swapped any more.
-# It must be the real folder, not a link, and belong to root or the user. Sets
-# o (owner) and m (mode) for the caller. Only for a subshell.
+# Goes into the output folder, or a folder in it, and stays there: "." cannot be
+# swapped any more. It must be the real folder, not a link, and belong to root or
+# the user. $PWD does not tell: cd -P works out the path first and goes there
+# after that, so a link put there in between leads into another folder. The
+# kernel knows where "." really is. Everything root changes or packs in the
+# output folder starts here, and then uses names relative to ".". Sets o (owner)
+# and m (mode) for the caller. Only for a subshell.
 _enter() {   # dir
-  local p
+  local p d=$1 below=''
+  [[ $1 == "$OUT_DIR"/* ]] && d=$OUT_DIR below=${1#"$OUT_DIR"}
   cd -P -- "$1" || return 1
-  p=$(readlink -f -- "$(dirname -- "$1")")
-  [[ $PWD == "${p%/}/$(basename -- "$1")" ]] || return 1
+  p=$(readlink -f -- "$(dirname -- "$d")")
+  [[ $(readlink /proc/self/cwd) == "${p%/}/$(basename -- "$d")$below" ]] || return 1
   read -r o m < <(stat -c '%u %a' .)
   [[ $o == 0 || $o == "$(_trust_uid)" ]]
 }
@@ -2277,9 +2282,13 @@ install_run() {
   if [[ ! -e $I_BIN ]]; then
     ui_line "${DIM}no installer file to clean up${RESET}"
   elif [[ $del == y ]]; then
-    rm -f "$I_BIN"
-    ui_line "${GREEN}${S_CHECK}${RESET} installer deleted"
-    log_msg "Installer deleted"
+    if _rm_item "$I_BIN"; then
+      ui_line "${GREEN}${S_CHECK}${RESET} installer deleted"
+      log_msg "Installer deleted"
+    else
+      warn "Could not remove $I_BIN"
+      log_msg "Installer not deleted: $I_BIN"
+    fi
   else
     ui_line "${DIM}installer kept: $I_BIN${RESET}"
     log_msg "Installer kept at $I_BIN"
@@ -2953,7 +2962,7 @@ transfer_outputs() {
   # Only regular files and folders of the output dir, never /tmp. Names are
   # handled NUL-separated and start with ./, so none can act as an option.
   while IFS= read -r -d '' f; do list+=("$f"); done < <(
-    cd "$OUT_DIR" && find . -maxdepth 1 \( -type f -o -type d \) \
+    _enter "$OUT_DIR" 2>/dev/null && find . -maxdepth 1 \( -type f -o -type d \) \
       \( -name 'cvt_*.log' -o -name 'acropsh_*.log' -o -name 'acropsh_*.zip' \
          -o -name 'backup_traffic_*.log' -o -name 'acronis-install-*.log' \
          -o -name '*-service_summary.html' -o -name 'system_report_*' -o -name 'service_logs_*.tar.gz' \) \
@@ -2992,7 +3001,8 @@ transfer_outputs() {
   # --no-unquote: tar 1.26 (EL7) otherwise mangles names with a backslash.
   # Exit 1 = a log changed while being read (fine); 2 = files are missing.
   printf '%s\0' "${list[@]}" \
-    | tar -cf "$staging/bundle.tar" -C "$OUT_DIR" --no-unquote --null -T - 2>/dev/null
+    | ( _enter "$OUT_DIR" || exit 2
+        exec tar -cf "$staging/bundle.tar" --no-unquote --null -T - ) 2>/dev/null
   rc=$?
   if (( rc > 1 )); then
     error "Packing the files failed (tar exit $rc) — nothing was sent"
@@ -3710,12 +3720,17 @@ show_help() {
 # Overwrites and removes a leftover token file. shred follows links, and the
 # name can be swapped after find saw it. So shred gets the open file that
 # _trust_open checked (regular, one link, of root or the user), never the name.
+# In the output folder it must also be the file with that name in the real
+# folder: it has one link, so it cannot be in another folder as well.
 # Anything else is only unlinked. rm does not follow a link.
 _shred_token() {   # file
   local rc=1
   TRUST_WHY=''
   if command -v shred >/dev/null 2>&1 && _trust_open "$1"; then
-    shred /proc/self/fd/9 2>/dev/null; rc=$?
+    if [[ $1 != "$OUT_DIR"/* ]] \
+      || ( _enter "${1%/*}" && [[ $(stat -c '%d:%i' -- "./${1##*/}") == "$(stat -L -c '%d:%i' /proc/self/fd/9)" ]] ) 2>/dev/null; then
+      shred /proc/self/fd/9 2>/dev/null; rc=$?
+    else _no "its folder was replaced"; fi
     exec 9<&-
   fi
   _rm_item "$1" && return "$rc"
@@ -3723,8 +3738,8 @@ _shred_token() {   # file
 # Removes one item. In the output folder relative to the real, checked folder:
 # the folder itself could have been swapped for a link to another one.
 _rm_item() {   # path
-  if [[ $1 == "$OUT_DIR"/* && ${1#"$OUT_DIR"/} != */* ]]; then
-    ( _enter "$OUT_DIR" && rm -rf -- "./${1##*/}" ) 2>/dev/null
+  if [[ $1 == "$OUT_DIR"/* ]]; then
+    ( _enter "${1%/*}" && rm -rf -- "./${1##*/}" ) 2>/dev/null
   else
     rm -rf -- "$1" 2>/dev/null
   fi
