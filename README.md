@@ -14,7 +14,7 @@ built for the Datacomm Cloud Business backup portal
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
 
-**Quick start →** `sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"`
+**Quick start →** `curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh && sudo bash ./installer-acronis.sh`
 
 </div>
 
@@ -111,15 +111,15 @@ After a run, for troubleshooting, the tool copies the vendor log (`/var/log/true
 
 ```bash
 tmux new -s acronis          # later: tmux attach -t acronis
-sudo ./installer-acronis.sh
+sudo bash ./installer-acronis.sh
 ```
 
 Without them, use `cli` mode in a root shell (`sudo -i`) with `nohup` or `setsid`, which also outlive the session:
 
 ```bash
 export ACRONIS_MODE=cli ACRONIS_TOKEN=XXXX-XXXX-XXXX
-nohup /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
-# or: setsid /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+nohup bash /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+# or: setsid bash /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
 ```
 
 ### Uninstall agent `(u)`
@@ -197,26 +197,34 @@ Built-in guide: pick a topic from a one-screen list (same letters as the menu). 
 
 ## 🚀 Usage
 
-### One-liner (recommended — no download, no git clone)
+### Download and run (recommended — no git clone)
+
+Download the script to a file in your home folder, look at it if you like, then start it in a terminal:
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"
-```
-
-### Download with curl (no git clone)
-
-Grab the script, keep it on the host, reuse it any time:
-
-```bash
+cd ~
 curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh
-sudo bash installer-acronis.sh
+less ./installer-acronis.sh          # optional: read it before root runs it
+sudo bash ./installer-acronis.sh
 ```
+
+Without `curl`, download it with `wget` instead:
+
+```bash
+wget -O installer-acronis.sh https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh
+```
+
+If the download shows an error, do not start the file; download it again.
+
+> The old one-liner `sudo bash -c "$(curl ...)"` no longer works: the script is larger than the 128 KB that Linux allows for one argument (*Argument list too long*). Do not pipe the download into `bash` either: the tool then has no keyboard for its questions.
 
 Pin to the current release instead of `main`:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh
 ```
+
+With `wget`: `wget -O installer-acronis.sh` and the same address. See [Releases](../../tags) for all tags.
 
 After downloading, verify you actually run the version you expect:
 
@@ -233,16 +241,6 @@ cd acronis-installer
 sudo bash installer-acronis.sh
 ```
 
-<details>
-<summary>📎 Run a pinned version as one-liner (tag)</summary>
-
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh)"
-```
-
-See [Releases](../../tags) for all tags.
-</details>
-
 ### Install modes
 
 The Install Agent action has three modes, selected with `ACRONIS_MODE`:
@@ -256,7 +254,7 @@ The Install Agent action has three modes, selected with `ACRONIS_MODE`:
 #### Manual mode — Acronis' own setup wizard
 
 ```bash
-ACRONIS_MODE=manual sudo -E ./installer-acronis.sh
+ACRONIS_MODE=manual sudo -E bash ./installer-acronis.sh
 ```
 
 - Guided flow stays interactive (portal → version → architecture auto-select → download with progress bar → token)
@@ -266,7 +264,7 @@ ACRONIS_MODE=manual sudo -E ./installer-acronis.sh
 Already have the `.bin` downloaded? The guided flow offers it in the "Installer source" step, or run its wizard directly, skipping the guided flow:
 
 ```bash
-ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x86_64.bin sudo -E ./installer-acronis.sh
+ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x86_64.bin sudo -E bash ./installer-acronis.sh
 ```
 
 #### CLI mode — headless automation
@@ -275,7 +273,7 @@ ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x
 ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
   [ACRONIS_PORTAL=1] [ACRONIS_VERSION=latest] [ACRONIS_COMPONENT=] \
   [ACRONIS_DEBUG=1] [ACRONIS_KEEP_BIN=1] [ACRONIS_BIN=/path/agent.bin] \
-  sudo -E ./installer-acronis.sh
+  sudo -E bash ./installer-acronis.sh
 ```
 
 | Env var | Meaning | Default |
@@ -297,7 +295,7 @@ Behavior: missing token / unknown version / bad component → clean error messag
 - name: Install Acronis agent (unattended)
   ansible.builtin.shell: |
     ACRONIS_MODE=cli ACRONIS_TOKEN={{ token }} ACRONIS_VERSION=latest \
-      ./installer-acronis.sh
+      bash ./installer-acronis.sh
   args:
     chdir: /root/acronis-installer
   register: acronis
@@ -327,6 +325,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 
 <details><summary><b>Unreleased</b> — SECURITY: untrusted files are no longer run or packed as root</summary>
 
+* **Quick start**: the one-liner `sudo bash -c "$(curl ...)"` failed with *Argument list too long*, because the script is now larger than 128 KB. This README now downloads the script to a file first, and its examples start it with `bash`, so the file does not have to be executable.
 * **Installer**: `/tmp` is no longer searched. A local installer or `ACRONIS_BIN` must pass an ownership and permission check and runs from a verified private copy in `/var/lib/acronis-installer.*`. A file that belongs to the user who ran `sudo` or plain `su` needs a Yes (default No). In `cli` mode `ACRONIS_BIN` must belong to root.
 * **Installer, whole chain in the trusted folder (P1)**: the Acronis wrapper extracts the real installer to `HOME`, which then loads its libraries from `HOME` and unpacks packages into the temp dir — all of which the invoking user can write to. A single launcher now runs every installer call (component list, manual wizard, unattended, direct `ACRONIS_BIN`) with `HOME`, `TMPDIR` and `--tmp-dir` inside the private `/var/lib` folder and a fixed system `PATH`, re-checking that the folder is root-owned `0700` right before each start. **Downloads are written straight into that folder** and run from there; `~/acronis-installer/` only gets a non-executable copy. Needs ≈ 2 × the installer size + 200 MB free in `/var/lib`, checked before the download and, on Reinstall, before the old agent is removed. The vendor log and small installer text files are copied back to `~/acronis-installer/` with any token/password redacted; the token options-file is never copied. A new workspace is created owned by the invoking user; an existing one is left untouched.
 * **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run, and shreds a leftover token options-file inside a dead session's private folder.
