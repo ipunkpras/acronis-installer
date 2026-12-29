@@ -701,12 +701,14 @@ ui_confirm() {
 
 # ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
 #   For a question whose Yes runs a file as root: one key is not enough, it can
-#   come late from a key that was held down before. Without a terminal there is
-#   no such key, and y or yes counts, as in ui_confirm.
+#   come late from a key that was held down before, with "| tee log" too. Only
+#   when the answers are piped in there is no such key, and y or yes counts, as in
+#   ui_confirm.
 ui_confirm_typed() {
-  local _out=$1 _q=$2 _a=''
-  if (( ! UI_TTY )); then ui_confirm "$_out" "$_q" n; return 0; fi
-  ui_text _a "$_q" "" 0 "type yes and press Enter to run it, anything else means No" || _a=''
+  local _out=$1 _q=$2 _a='' _how="type yes and press Enter to run it, anything else means No"
+  if [[ ! -t 0 ]]; then ui_confirm "$_out" "$_q" n; return 0; fi
+  (( UI_TTY )) || { _q+=" ($_how)" _how=''; }   # the plain prompt shows no hint
+  ui_text _a "$_q" "" 0 "$_how" || _a=''
   _a=${_a//[[:space:]]/}
   [[ ${_a,,} == yes ]] && printf -v "$_out" y || printf -v "$_out" n
 }
