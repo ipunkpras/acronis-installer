@@ -1577,7 +1577,8 @@ _fetch() {   # curl|wget args
 }
 # Version and file lists of a portal. Never a second try without checking the
 # certificate: whoever controls the network could then forge these lists, for
-# example to offer only an old version. Returns 5 for a bad certificate.
+# example to offer only an old version. Returns 51, 60 or 77 for a bad certificate
+# (see _cert_hint).
 # Redirects are followed one by one, and only to a plain https address on the
 # same host (any port): never to http, to another host, or with a query.
 # Without curl there are none, wget cannot limit them.
@@ -1585,13 +1586,14 @@ _fetch() {   # curl|wget args
 fetch_page() {   # url file
   local url=$1 rc r code next host hop=0
   if ! command -v curl >/dev/null 2>&1; then
-    _fetch wget -qO "$2" "$url" 2>/dev/null; return
+    ( _fetch wget -qO "$2" "$url" 2>/dev/null ); rc=$?   # _fetch ends in exec
+    (( rc == 5 )) && rc=60   # wget: bad certificate
+    return "$rc"
   fi
   host=$(_url_host "$url")
   while (( hop++ < 6 )); do
     : > "$2"   # curl leaves the file alone when the answer is empty
     r=$(_fetch curl -s --retry 3 --connect-timeout 15 --max-time 300 -o "$2" -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null); rc=$?
-    [[ $rc == 60 || $rc == 77 ]] && return 5
     (( rc == 0 )) || return "$rc"
     code=${r%% *} next=${r#* }
     case $code in
@@ -1631,20 +1633,29 @@ _remote_size() {   # url -> bytes, 0 = unknown
   _fetch curl -sIL --max-time 20 "$1" 2>/dev/null \
     | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r'
 }
-_cert_hint() {
+# Says why a server was refused, if it was for its certificate. Exit codes of curl:
+# 60, 77 = not trusted; 51 = for another host name (before 7.62, later that is 60 too).
+_cert_hint() {   # exit code
+  [[ $1 == 51 || $1 == 60 || $1 == 77 ]] || return 0
   error "The certificate of the server is not trusted, so nothing was downloaded"
+  if [[ $1 == 51 ]]; then
+    ui_line "It was made for another host name than the one that was asked for. Check the"
+    ui_line "address of the portal, and whether a proxy answers in its place."
+    return 0
+  fi
   ui_line "Private CA? Add it to the trust store of the system (update-ca-certificates or"
   ui_line "update-ca-trust). CURL_CA_BUNDLE, SSL_CERT_FILE and ~/.curlrc are ignored."
+  ui_line "The certificate must also be valid now and made for the host name that was asked for."
 }
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
 # 3.0.0: Vite-style progress line  ◒  label  ████████░░░░  45%  120M / 260M  12s
 download() {
-  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0 cert='60|77'
+  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0 wget=0
   expected=$(_remote_size "$url")
   if command -v curl >/dev/null 2>&1; then
     _fetch curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
   else
-    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!; cert=5
+    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!; wget=1
   fi
   BG_PID=$pid
   t0=$SECONDS
@@ -1673,7 +1684,8 @@ download() {
     rm -f "$dest.tmp"
     printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
       "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
-    [[ "|$cert|" == *"|$rc|"* ]] && _cert_hint   # exit codes of curl / wget for it
+    (( wget && rc == 5 )) && rc=60   # wget: bad certificate
+    _cert_hint "$rc"
     return 1
   fi
   mv -f "$dest.tmp" "$dest"
@@ -1922,7 +1934,7 @@ install_prepare() {
     step "Version"
     local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
     run_bg "Fetching versions from $DL" fetch_page "$DL/" "$tmpf" \
-      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
+      || { _cert_hint $?; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
     page=$(<"$tmpf")
     local -a vers=()
     mapfile -t vers < <(grep -oP 'href="\K[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?=/")' <<<"$page" | sort -uVr)
@@ -1953,7 +1965,7 @@ install_prepare() {
     step "Installer files"
     local BASE_URL="$DL/$DL_VERSION"
     run_bg "Scanning installers" fetch_page "$BASE_URL/" "$tmpf" \
-      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
+      || { _cert_hint $?; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
     page=$(<"$tmpf")
     local -a installers=()
     # plain file names only: no path, no other host, nothing for the terminal
@@ -3248,7 +3260,7 @@ _fetch_acropsh() {   # url user-agent cookiejar zip
   local code rc
   ( _fetch curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null )
   code=$(_fetch curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w '%{http_code}' "$1&download=1" 2>/dev/null); rc=$?
-  [[ $rc == 60 || $rc == 77 ]] && return "$rc"   # certificate not trusted
+  [[ $rc == 51 || $rc == 60 || $rc == 77 ]] && return "$rc"   # certificate not trusted
   [[ $rc == 0 && $code == 200 ]]
 }
 run_acropsh() {
@@ -3268,7 +3280,7 @@ run_acropsh() {
   code=$?
   rm -f "$cookiejar"
 
-  [[ $code == 60 || $code == 77 ]] && _cert_hint
+  _cert_hint "$code"
   if [[ $code -ne 0 ]]; then
     _drop_private "$w"
     zip_file="$OUT_DIR/acropsh.zip"
