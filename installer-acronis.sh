@@ -26,7 +26,10 @@ for _v in $(compgen -A shopt inherit_errexit) ${BASHOPTS//:/ }; do
     *) shopt -u "$_v" 2>/dev/null;;
   esac
 done
-umask 022   # not the one of the user: with 0 everyone could change the logs
+# With the umask 0 of a user everyone could change the logs. For group and others
+# this only takes rights away: a stricter one (027, 077) stays, also for the
+# Acronis installer. The owner, root, keeps all rights: the tool needs them.
+umask u=rwx,go-w
 # The only PATH of this tool and of all it starts; exported below.
 SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PATH=$SYS_PATH
@@ -1054,15 +1057,15 @@ _enter() {   # dir
 # planted link, FIFO or hard link must never be followed or written to: the
 # copy is made under a new name and then renamed over the target. If the user
 # can write there, it is done with their rights, otherwise by root for them.
+# The mode is 666 minus the umask, normally 644 (chmod =rw does that).
 # "root" = the copy stays root's (installers, see _trusted_copy).
 _publish() {   # source name [dir] [root]
   local src=$1 name=$2 dir=${3:-$OUT_DIR} own=${4:-user} u=${SUDO_USER:-${USER:-root}}
   (
     _enter "$dir" || exit 1
-    umask 022
     if [[ $own == user && $(_trust_uid) != 0 ]] && runuser -u "$u" -- test -w .; then
-      exec runuser -u "$u" -- sh -c 'umask 022; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
-        cat > "$t" && chmod 644 "$t" && mv -fT -- "$t" "$1" && exit 0; rm -f -- "$t"; exit 1' _ "./$name" < "$src"
+      exec runuser -u "$u" -- sh -c 'umask "$2"; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
+        cat > "$t" && chmod =rw "$t" && mv -fT -- "$t" "$1" && exit 0; rm -f -- "$t"; exit 1' _ "./$name" "$(umask)" < "$src"
     fi
     # root may only chown where nobody else can touch the entries
     [[ $own == root ]] || (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
@@ -1089,15 +1092,15 @@ _append() {   # name
     _enter "$OUT_DIR" || exit 1
     if [[ $(_trust_uid) != 0 ]]; then
       timeout -k 2 20 runuser -u "$u" -- sh -c '[ -w . ] || exit 3
-        umask 022
+        umask "$2"
         if [ -h "$1" ] || [ ! -f "$1" ] || [ ! -w "$1" ]; then
           t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
           if [ ! -h "$1" ] && [ -f "$1" ]; then
             cat -- "$1" > "$t" || mv -fT -- "$1" "$1.old"
           fi
-          chmod 644 "$t" && mv -fT -- "$t" "$1" || { rm -f -- "$t"; exit 1; }
+          chmod =rw "$t" && mv -fT -- "$t" "$1" || { rm -f -- "$t"; exit 1; }
         fi
-        exec cat >> "$1"' _ "./$1"
+        exec cat >> "$1"' _ "./$1" "$(umask)"
       rc=$?
       (( rc == 3 )) || exit "$rc"
     fi
@@ -1105,7 +1108,7 @@ _append() {   # name
     (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
     [[ ! -L ./$1 ]] || exit 1
     [[ ! -e ./$1 || "$(LC_ALL=C stat -c '%F %h' -- "./$1")" =~ ^regular\ (empty\ )?file\ 1$ ]] || exit 1
-    umask 022; cat >> "./$1"
+    cat >> "./$1"
   ) >/dev/null 2>&1
 }
 
@@ -3343,7 +3346,7 @@ run_acropsh() {
   ui_bar
   if [[ $rc -eq 0 && -n $moved ]]; then
     success "${BOLD}acropsh completed${RESET} — health report: $moved"
-    ui_line "${DIM}fetchable over SFTP without root (chmod 644, owned by ${SUDO_USER:-${USER:-root}})${RESET}"
+    ui_line "${DIM}fetchable over SFTP without root (owned by ${SUDO_USER:-${USER:-root}})${RESET}"
   elif [[ $rc -eq 0 ]]; then
     warn "${BOLD}acropsh completed${RESET}, but no new HTML report was created — check the output above"
   else
