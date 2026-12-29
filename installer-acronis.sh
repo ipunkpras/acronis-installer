@@ -1794,12 +1794,15 @@ _bin_refused() {   # name
 
 # The install log is written to I_LOG_ROOT in /var/log, which only root can read.
 # I_LOG in the output folder is the copy for the user: _sync_log adds what is new.
+# head comes first: it stops at n by itself. The other way round it ends before
+# tail when the log grows meanwhile, tail then fails, and the part that was
+# already added is added again the next time.
 _sync_log() {
   local n
   [[ -n $I_LOG ]] || return 0
   n=$(stat -c%s -- "$I_LOG_ROOT" 2>/dev/null) || return 0
   (( n > I_LOG_POS )) || return 0
-  tail -c "+$((I_LOG_POS + 1))" -- "$I_LOG_ROOT" | head -c "$((n - I_LOG_POS))" | _append "${I_LOG##*/}" || return 1
+  head -c "$n" -- "$I_LOG_ROOT" | tail -c "+$((I_LOG_POS + 1))" | _append "${I_LOG##*/}" || return 1
   I_LOG_POS=$n
 }
 log_msg() { [[ -n $I_LOG ]] && { echo -e "[$(date '+%F %T')] $*" >> "$I_LOG_ROOT"; _sync_log; }; return 0; }
