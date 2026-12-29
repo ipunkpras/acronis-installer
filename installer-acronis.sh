@@ -2585,14 +2585,16 @@ check_components() {
   ui_section "Feature dirs" "/usr/lib/Acronis"
   ui_line "$flist"
 
-  local snap=missing
+  local snap=missing dk=''
   ui_section "Kernel module" "snapapi"
-  if lsmod 2>/dev/null | grep -q snapapi; then
+  # Not lsmod | grep -q: grep ends at the first match, lsmod can then die of SIGPIPE,
+  # and with pipefail a loaded module looks as if it were missing.
+  if [[ $(lsmod 2>/dev/null) == *snapapi* ]]; then
     local modver
     snap=loaded
     modver=$(modinfo snapapi26 2>/dev/null | awk -F': +' '/^version:/{print $2}')
     ui_line "${GREEN}${S_ON}${RESET} loaded in kernel${modver:+ ${DIM}v$modver${RESET}}"
-  elif command -v dkms >/dev/null 2>&1 && dkms status 2>/dev/null | grep -qi snapapi; then
+  elif dk=$(dkms status 2>/dev/null); [[ ${dk,,} == *snapapi* ]]; then
     snap=built
     ui_line "${YELLOW}${S_OFF}${RESET} built via DKMS but not loaded — a reboot may be needed"
   else
@@ -2824,7 +2826,7 @@ collect_service_logs() {
   for u in aakore acronis_mms acronis_schedule; do
     systemctl is-active --quiet "$u" 2>/dev/null || findings+=("${RED}${S_CROSS}${RESET} $u is not active")
   done
-  lsmod 2>/dev/null | grep -q '^snapapi' || findings+=("${RED}${S_CROSS}${RESET} snapapi kernel module not loaded (volume backups fail)")
+  [[ $'\n'$(lsmod 2>/dev/null) == *$'\n'snapapi* ]] || findings+=("${RED}${S_CROSS}${RESET} snapapi kernel module not loaded (volume backups fail)")
   (( portal_ok )) || findings+=("${RED}${S_CROSS}${RESET} portal ${PORTAL_HOST}:443 unreachable")
   [[ -n $var_free_kb ]] && (( var_free_kb < 1048576 )) && \
     findings+=("${YELLOW}${S_WARN}${RESET} only $(_ui_human $((var_free_kb * 1024))) free on /var (logs and DB live there)")
