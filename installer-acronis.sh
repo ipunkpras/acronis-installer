@@ -1150,13 +1150,16 @@ I_SECRET=''
 _redact() {
   local LC_ALL=C l o x v w t nl=$'\n' big part i m n eof=0
   local q="\\\\?[\"']" s='[[:space:]]*' S='[[:space:]]+'
-  local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee])|[Ss][Ee][Cc][Rr][Ee][Tt]([-_. ]?([Aa][Cc][Cc][Ee][Ss][Ss][-_. ]?)?[Kk][Ee][Yy])?|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss])[-_. ]?[Kk][Ee][Yy])'
+  local old='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
+  local key="($old|"'[Ss][Ee][Cc][Rr][Ee][Tt]([-_. ]?([Aa][Cc][Cc][Ee][Ss][Ss][-_. ]?)?[Kk][Ee][Yy])?|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss])[-_. ]?[Kk][Ee][Yy])'
   local weak='([Pp][Aa][Ss][Ss]|[Pp][Ww][Dd])'   # also a part of other words: bypass, compass
   local val="($q)?(${S}[A-Za-z_:.-]+=(\"[^\"]*\"|'[^']*'))*${S}[Vv][Aa][Ll][Uu][Ee]$s=$s"
   local is="$S([Ii][Ss]|[Ww][Aa][Ss])$s:?$S((now|set|changed|reset)$S(to$S)?)?"
   local auth="[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]($q)?${s}[:=]$s(($q)?([Bb]earer|BEARER|[Bb]asic|BASIC|[Nn]egotiate|NTLM|[Tt]oken|[Aa]pi[Kk]ey)$S)?"
   local sep="($q)?$s(:=|=>|=+|:)$s" tag="($S([^<>]*[^/<>])?)?>"   # tag: the rest of <key a="b">
-  local r1="--[A-Za-z-]*$key$S|$key($sep|$val|$is)" r3="--[A-Za-z-]*$weak$S|$weak($sep|$val)" r r0
+  local r1="--[A-Za-z-]*$key$S|$key($sep|$val|$is)" r3="--[A-Za-z-]*$weak$S|$weak($sep|$val)" r r0 all
+  # a secret in an attribute: <key password="b">
+  local at="($key|$weak)$s(:=|=>|=+|:)$s(\"[^\"]*(\"|\$)|'[^']*('|\$)|[^[:space:]\"'>]+)"
   local br="[Bb][Ee][Aa][Rr][Ee][Rr]($sep|$S([Tt][Oo][Kk][Ee][Nn]$S)?)"
   # a quote only ends a value if something follows that can come after a value
   local e="],;:.!?})>/&|<[:space:]\\"
@@ -1205,9 +1208,18 @@ _redact() {
     [[ $x == *bearer* ]] && r+="|$br"
     if [[ -n $r ]]; then
       r=${r#|} r0=$r; [[ $l == *'>'* ]] && r+="|($key|$weak)$tag"
-      while [[ $l =~ $r ]]; do
+      all=$r
+      # Two rounds: first only the names in $old, then all. One round would split some
+      # lines differently, and what the names in $old hide could be shown again. The
+      # second round works on the result of the first, so it can only hide more.
+      if [[ $x == *token* || $x == *pass[wp][odh]* || $x == *authorizat* ]] \
+        && [[ $x == *'>'* || $x == *secret* || $x == *a[pc][ic]*key* || $x == *pass[!wp]* || $x == *pwd* || $x == *bearer* ]]; then
+        r="--[A-Za-z-]*$old$S|$old($sep|$val|$is|$tag)"
+        [[ $x == *authorizat* ]] && r+="|$auth"
+      fi
+      while [[ $l =~ $r ]] || { [[ $r != "$all" ]] && l=$o$l o='' r=$all && [[ $l =~ $r ]]; }; do
         x=${BASH_REMATCH[0]}; v=''
-        if [[ $x == *'>' ]]; then
+        if [[ $x == *'>' && $r == "$all" ]]; then
           # not <key ...>, just a > or => later in the line: take what is before it
           t=${l%%"$x"*}
           [[ $x != *'=>' && $t =~ \<[A-Za-z0-9_.:-]*$ ]] || { [[ $x =~ $r0 ]] && x=${BASH_REMATCH[0]}; }
@@ -1217,8 +1229,8 @@ _redact() {
         t=${l%%"$x"*}; l=${l:${#t}+${#x}}; o+=$t$x
         w=${l%%[[:space:]]*}
         while [[ $w == *[].,\;:\!?\)] ]]; do w=${w%?}; done
-        n="      $t"; n=${n: -6}$x; n=${n,,}
-        if [[ $n =~ (by|com|tres|sur|over|under)pass([^a-z]|$) ]]; then :
+        n="      $t"; n=${n: -6}${x%%[!A-Za-z-]*}; n=${n,,}
+        if [[ $n =~ (by|com|tres|sur|over|under)pass$ ]]; then :
         elif [[ $x == PWD[!A-Za-z]* && $l =~ ^$q?/ && ( $t != *[A-Za-z0-9_] || $t == *OLD ) ]]; then :   # a folder
         elif [[ ${x,,} == bearer*[[:space:]] && ( $bw == *" ${w,,} "* || $w =~ ^(realm|scope|error|error_description|error_uri)= ) ]]; then :
         elif [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
@@ -1228,6 +1240,14 @@ _redact() {
             elif [[ $l == *'</'* ]]; then v=${l%%'</'*}
             elif [[ $l =~ ^[^[:space:]\<]+[[:space:]]*$ ]]; then v=$l
             fi
+            w=${x#"${x%%[[:space:]]*}"}; o=${o:0:${#o}-${#w}}   # the attributes
+            while [[ $w =~ $at ]]; do
+              x=${BASH_REMATCH[0]}; t=${w%%"$x"*}; w=${w:${#t}+${#x}}
+              m=${x%%[=:]*}; n=${x:${#m}}; m+=${n%%[!=:>[:space:]]*}; n=${x:${#m}:1}
+              [[ $n == [\"\'] ]] || n=''
+              o+=$t$m$n'[removed]'; [[ -n $n && $x == *"$n" && ${#x} -gt $(( ${#m} + 1 )) ]] && o+=$n
+            done
+            o+=$w
           fi
         elif [[ $l == '\"'* || $l == "\\'"* ]]; then   # JSON inside a string
           w=${l:0:2}; o+=$w; l=${l:2}; v=${l%%"$w"*}
@@ -1238,7 +1258,8 @@ _redact() {
         elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then
           # "password: not set" is a status, "password: no abc" a value with spaces.
           # The status ends with the line, at a comma or full stop, or at a new name=
-          if [[ -n ${w//\*/} && $x == *[:=]* && $x != *[\"\']* && ${x,,} != authorizat*:*([[:space:]]) ]]; then
+          if [[ ${w,,} == @(is|was) && ${x,,} != bearer* ]]; then v=${l%$'\r'}
+          elif [[ -n ${w//\*/} && $x == *[:=]* && $x != *[\"\']* && ${x,,} != authorizat*:*([[:space:]]) ]]; then
             m=$l
             while m=${m#"${m%%[![:space:]]*}"}; [[ -n $m ]]; do
               w=${m%%[[:space:]]*}; m=${m#"$w"}
