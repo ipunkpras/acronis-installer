@@ -428,9 +428,14 @@ _ui_sym() {
 # ---- select ------------------------------------------------------------
 # ui_select OUTVAR "message" DEFAULT_INDEX "key|label|hint" ...
 #   key  = optional one-letter shortcut (selects immediately)
-#   sets OUTVAR to the chosen index; returns 1 on Esc, or q if no item has that
+#   sets OUTVAR to the chosen index; returns 1 on Esc, Ctrl-D, or q if no item has that
 #   shortcut (cancelled), 2 when the
 #   input has ended: a menu that is shown again must then stop, not loop
+#
+# Keys are read with -d '': Enter is then $'\n', and an empty key is a NUL. That is
+# what a Ctrl-D becomes that was typed just before a prompt reads its first key
+# (the terminal is still in line mode then). Without it, bash 4.2 (CentOS 7) takes
+# the NUL for Enter, that is for a Yes. Ctrl-D always cancels, like Esc.
 _ui_opt() {   # idx cur key label hint cols labelwidth
   local _i=$1 _c=$2 _k=$3 _l=$4 _h=$5 _cols=$6 _lw=${7:-0} _room
   _room=$(( _cols - 8 - (${#_k} ? 2 : 0) ))
@@ -507,7 +512,7 @@ ui_select() {
     _foot="up/down move ${S_DOT} enter select ${S_DOT} esc cancel"
     (( _n > _vis )) && _foot="$((_cur+1))/$_n ${S_DOT} $_foot"
     printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_END" "$RESET" "$DIM" "$_foot" "$RESET"
-    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 2; }
+    IFS= read -rsn1 -d '' _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 2; }
     case $_key in
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
@@ -520,7 +525,8 @@ ui_select() {
           '[6') read -rsn1 -t 0.05 _ || true; (( _cur = _cur + _vis > _n - 1 ? _n - 1 : _cur + _vis ));;
           '') _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
         esac;;
-      ''|' ') break;;
+      $'\n'|' ') break;;
+      ''|$'\x04') _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
       *)
         _hit=-1
         for _i in "${!_opts[@]}"; do
@@ -552,9 +558,9 @@ _ui_read() {
   TTY_SAVE=$(stty -g 2>/dev/null)
   stty -icanon -echo min 1 time 0 2>/dev/null   # also between two keys: a pasted token must not show up
   while :; do
-    IFS= read -rsn1 _k || { _rc=2; break; }
+    IFS= read -rsn1 -d '' _k || { _rc=2; break; }
     case $_k in
-      ''|$'\r') break;;
+      $'\n'|$'\r') break;;
       $'\e')
         _k=''; IFS= read -rsn1 -t 0.05 _k || true
         [[ $_k == '[' || $_k == O ]] || { _rc=1; break; }
@@ -571,7 +577,7 @@ _ui_read() {
         if [[ $_k == $'\x15' ]]; then _s=''
         else _s=${_s%"${_s##*[![:space:]]}"}; _s=${_s%"${_s##*[[:space:]]}"}; fi
         (( _hide )) || while (( _i-- > ${#_s} )); do printf '\b \b'; done;;
-      $'\x04') [[ -n $_s ]] || { _rc=2; break; };;
+      ''|$'\x04') [[ -n $_s ]] || { _rc=2; break; };;
       [[:cntrl:]]) ;;
       *) _s+=$_k; (( _hide )) || printf '%s' "$_k";;
     esac
@@ -652,7 +658,7 @@ ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 # ---- confirm -------------------------------------------------------------
 # ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
 #   y / n keys answer at once, arrows/tab toggle, enter accepts
-#   Esc, q and end of input = n and return 1, never the default. Where n means
+#   Esc, q, Ctrl-D and end of input = n and return 1, never the default. Where n means
 #   "go on", the caller must stop on 1.
 ui_confirm() {
   local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a _rc=0
@@ -677,12 +683,12 @@ ui_confirm() {
       _y="$DIM$S_OFF Yes$RESET"; _n="$GREEN$S_ON$RESET No"
     fi
     printf '\r\033[K%s%s%s  %s %s/ %s\n' "$CYAN" "$S_BAR" "$RESET" "$_y" "$DIM" "$RESET$_n"
-    IFS= read -rsn1 _key || { _cur=1 _rc=1; break; }
+    IFS= read -rsn1 -d '' _key || { _cur=1 _rc=1; break; }
     case $_key in
       y|Y) _cur=0; break;;
       n|N) _cur=1; break;;
-      q|Q) _cur=1 _rc=1; break;;
-      ''|' ') break;;
+      q|Q|''|$'\x04') _cur=1 _rc=1; break;;
+      $'\n'|' ') break;;
       $'\t'|h|l) _cur=$(( 1 - _cur ));;
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
