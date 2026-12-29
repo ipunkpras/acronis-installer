@@ -68,7 +68,7 @@ built for the Datacomm Cloud Business backup portal
 └  up/down move · enter select · esc cancel
 ```
 
-Navigate with **↑/↓** (or `j`/`k`), **Enter** to select, or press the **yellow shortcut letter** to jump straight in. **Esc** cancels any prompt.
+Navigate with **↑/↓** (or `j`/`k`), **Enter** to select, or press the **yellow shortcut letter** to jump straight in. **Esc** cancels any prompt; **q** too, except while you type text.
 Prompts follow the [Clack](https://github.com/bombshell-dev/clack) look: `◆` active, `◇` answered, `▲` warning, `■` error/cancelled.
 Old fonts / serial consoles: `ACRONIS_ASCII=1` switches to plain ASCII symbols. `NO_COLOR=1` (or piping the output) disables colours.
 
@@ -79,7 +79,7 @@ Every option is reached with the arrow keys + Enter, or directly with its shortc
 
 ### Install agent `(i)`
 1. **Installer source** — the tool looks for an agent installer already on the machine (`*AgentFor*Linux*.bin` in `~/acronis-installer/` and the folder you started the script from; newest first). `/tmp` is not searched. See *Which local files are accepted* below. If one is found you choose: **use the local file** (no portal, no download) or **Download from portal**. If none is found it goes straight to the download.
-2. *Download only:* pick the **portal** (Datacomm preset, or a custom download-base URL + optional `-C` registration server).
+2. *Download only:* pick the **portal** (Datacomm preset, or a custom `https://` download-base URL + optional `-C` registration server).
 3. *Download only:* the version list is fetched live — pick one (newest first, marked *latest*).
 4. *Download only:* installer file is **auto-selected by OS architecture** (`uname -m`) — falls back to a keyword filter + list on unsupported arch. Then it is downloaded (validated, progress bar).
 5. Enter your **Registration Token** — input is masked (`•••`), and the token goes into a mode-600 options-file (never visible in `ps`, shredded after install or on Ctrl-C).
@@ -95,7 +95,7 @@ Every option is reached with the arrow keys + Enter, or directly with its shortc
 
 **Folder links:** the last folder of a path may not be a symlink. A symlink that belongs to root is accepted higher up in the path and when written as `folder/.`. If you start the tool inside such a folder, `ACRONIS_BIN=./file` is accepted, and so is a bare file name in `manual` mode; a bare name in `cli` mode and the menu search are refused. The real folder and file behind it are always checked.
 
-Root runs everything from a private folder `/var/lib/acronis-installer.<PID>.*/` (root-owned, `0700`), so nothing it executes can be swapped after the check. This covers the whole chain, not only the `.bin`: the Acronis wrapper extracts the real installer and its libraries into `HOME`, and unpacks its packages into the temp dir, all of which are pointed inside the private folder (`HOME`, `TMPDIR` and `--tmp-dir`), checked again right before the program starts. **A downloaded installer is written straight into this private folder too** and run from there; `~/acronis-installer/` only receives a non-executable copy for reuse. This still does not prove that Acronis made the file (that check is future work).
+Root runs everything from a private folder `/var/lib/acronis-installer.<PID>.*/` (root-owned, `0700`), so nothing it executes can be swapped after the check. This covers the whole chain, not only the `.bin`: the Acronis wrapper extracts the real installer and its libraries into `HOME`, and unpacks its packages into the temp dir, all of which are pointed inside the private folder (`HOME`, `TMPDIR` and `--tmp-dir`), checked again right before the program starts. **A downloaded installer is written straight into this private folder too** and run from there; `~/acronis-installer/` only receives a non-executable copy for reuse. This does not prove that Acronis made the file, see *How far a download can be trusted* in the changelog.
 
 Because the whole installer chain is staged under `/var/lib`, an install needs roughly **2 × the installer size + 200 MB** free there (about 2.6 GB for the current agent). The tool checks this before it downloads anything and, on **Reinstall**, again before the old agent is removed, and stops with a clear message if the space is short. Concurrent sessions each get their own private folder and never share a path. `/var/lib` must not be mounted `noexec`.
 
@@ -104,7 +104,23 @@ A local file whose name does not match this machine's architecture triggers a wa
 After a run, for troubleshooting, the tool copies the vendor log (`/var/log/trueimage-setup.log`) and any small `.log`/`.txt`/`.xml` files the installer left in the temp dir back into `~/acronis-installer/` as non-executable files owned by the invoking user. These copies are scanned and any registration token or password is replaced with `[removed]`; the token options-file itself is never copied.
 
 > 📄 Install log + downloaded installer copy + vendor log: `~/acronis-installer/` (per user); complete install log: `/var/log/acronis-install-*.log` (root)
-> ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C.
+> ⏱️ APT prerequisite phase can take 10–30 min — do **not** Ctrl-C: that stops the installer halfway.
+> 🔌 **Over SSH, start the tool in `tmux` or `screen`: a lost session stops the install.** See *Long installs over SSH* below.
+
+**Long installs over SSH:** when the connection drops, the tool stops the installer and cleans up, and a reinstall can then leave the machine without an agent. In `tmux` or `screen` the install goes on and you can come back to it:
+
+```bash
+tmux new -s acronis          # later: tmux attach -t acronis
+sudo ./installer-acronis.sh
+```
+
+Without them, use `cli` mode in a root shell (`sudo -i`) with `nohup` or `setsid`, which also outlive the session:
+
+```bash
+export ACRONIS_MODE=cli ACRONIS_TOKEN=XXXX-XXXX-XXXX
+nohup /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+# or: setsid /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+```
 
 ### Uninstall agent `(u)`
 Shows the service summary, then **one Yes/No confirmation**. Yes = **full removal**: agent, config, logs and registration.
@@ -114,6 +130,7 @@ Want to keep config & registration? Use **Reinstall agent** instead.
 ### Reinstall agent `(e)`
 For a broken or outdated agent that should stay registered in the portal. One **Yes/No** confirmation, then:
 1. The new installer is prepared **first** — same "Installer source" step as Install (local file or download), component and debug choice. The registration token is **optional** (Enter = keep the existing registration).
+   It is checked (format, completeness, CPU) and test-started before anything is removed.
 2. Only then the agent is removed with `--no-purge` — `/opt/acronis` config, logs and portal registration stay on disk.
 3. The agent is installed again.
 
@@ -264,7 +281,7 @@ ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
 | Env var | Meaning | Default |
 |---|---|---|
 | `ACRONIS_TOKEN` | Registration token (**required in cli mode**) | — |
-| `ACRONIS_PORTAL` | `1` = Datacomm preset, or a full download-base URL | `1` |
+| `ACRONIS_PORTAL` | `1` = Datacomm preset, or a full download-base URL (`https://` only) | `1` |
 | `ACRONIS_RAIN` | `-C` registration-server override (custom portals) | .bin built-in |
 | `ACRONIS_VERSION` | Exact version, or `latest` | `latest` |
 | `ACRONIS_COMPONENT` | e.g. `AgentForProxmox` | standard agent |
@@ -287,7 +304,7 @@ Behavior: missing token / unknown version / bad component → clean error messag
   failed_when: acronis.rc != 0
 ```
 
-> `sudo -E` (or `sudo -E env ACRONIS_...=...`) is required: plain `sudo` strips env vars, so the script would fall back to GUI mode.
+> `sudo -E` (or `sudo -E env ACRONIS_...=...`) is required: plain `sudo` strips env vars, so the script would fall back to GUI mode. Without a terminal it then stops with exit code 1.
 
 ---
 
@@ -329,7 +346,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **Certificate errors (R-4)**: if a download fails because the server's certificate is not trusted, the tool now says so and that a private CA belongs in the system's trust store. Before, it only said *Download failed*.
 * **Files root writes into your folder (W1)**: root wrote `audit.log`, the install log, the traffic log, the service-log bundle and the sysinfo report into `~/acronis-installer/` by name. A symlink planted there under such a name made root append to or overwrite any file. Root no longer opens files there itself: every write is done with the rights of the user who owns the folder, or, if the folder belongs to root, only when nobody else can change it. A planted link, FIFO or hard link is replaced by a normal file. What changes for you:
   * These files now belong to you, not to root. An old `audit.log` of root is taken over with its text; one that you cannot read is kept as `audit.log.old`.
-  * The install log is written to `/var/log/acronis-install-<host>-<date>-<PID>.log` (readable by root only) and copied to `~/acronis-installer/` as it grows, about every 30 s while the installer runs. If you stop the tool while the installer goes on, only the file in `/var/log` gets the rest.
+  * The install log is written to `/var/log/acronis-install-<host>-<date>-<PID>.log` (readable by root only) and copied to `~/acronis-installer/` as it grows, about every 30 s while the installer runs. If the tool is killed with `kill -9`, only the file in `/var/log` gets the rest.
   * The log of *Backup traffic debug* appears in the folder when you stop the monitor, also with Ctrl-C.
   * If `~/acronis-installer` is a symlink, or a group or others can write to a folder that belongs to root, nothing is written there; the logs in `/var/log` are complete.
 * **Clean artifacts, swapped files (N8-1)**: a leftover token file in `~/acronis-installer/` that was replaced by a symlink at the right moment made root overwrite and empty the file behind the link, for example `/etc/shadow`, even with plain `sudo`. The tool now overwrites only the opened file after checking it (regular, one link, owned by root or you) and just removes anything else, with a message. A line break in a file name could also make root delete a file or folder of the same name in the folder you started the tool from; names are now kept whole. Items in the output folder are deleted inside the real folder, so swapping the folder for a link does not help either.
@@ -341,10 +358,21 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **`TMP_DIR` (N8-2)**: this undocumented variable let your user choose a path at which root made a folder, for example `/etc/nologin`, which blocks logins. A value such as `-delete` made *Clean artifacts* delete the files in your output folder without asking. The variable is now ignored; the copy of a downloaded installer always goes to `~/acronis-installer/`.
 * **"Run this file as root?" (N8-3)**: a `y` that was held down before the question and repeated slowly (stalled SSH, busy host) could answer it. In a terminal you now have to type `yes` and press Enter; anything else means No. `cli` mode never asks, and without a terminal `y` or `yes` still counts.
 * Without a terminal, only `y` or `yes` now counts as Yes.
+* **Download authenticity (H4)**: the version list and the file list were fetched again *without* checking the certificate if the first try failed, so someone who controls the network or the proxy could forge them. That second try is gone: a certificate that is not trusted now stops the install with a message, and nothing is downloaded. Everything the tool fetches (lists, installer, acropsh, CVT) must be `https`, also after a redirect.
+  * **Redirects of the version and file lists** are followed only to an `https` address on the same host (another port is fine). A redirect to another host or to `http` is refused, and the message shows where it points to. The installer itself may be redirected to any `https` address, because the portal vouches for it. Without `curl` on the machine, no redirect is followed.
+  * **Custom portals need `https://`** and a plain address, `https://host[:port]/path`. An `http://` portal is refused, because root would run what it sends. A portal with a self-signed certificate works once its CA is in the system's trust store.
+  * Only plain file names from the list are used. A name with a path, another host or special characters is ignored.
+  * **What this does not cover:** see *How far a download can be trusted* below.
+* **Menu without input (H5)**: started without a terminal (cron, Ansible, a pipe, a closed SSH session, or `sudo` without `-E` that lost `ACRONIS_MODE=cli`), the menu printed itself forever. When the input ends, the tool now stops with a message and exit code 1. *Backup traffic debug* stops too. A question that nobody can answer counts as No, also where Yes is the default, and an install or reinstall whose questions are not all answered is cancelled before anything is changed.
+* **Ctrl-C during an install (H6)**: Ctrl-C, `kill` or a lost SSH session ended the tool, but the Acronis installer went on unseen as root. Now the tool stops it with everything it started, waits until all of it has ended (up to 60 s, then it is killed), saves the logs, and removes the private folder with the token file. The same goes for the uninstaller, `RegisterAgent`, *Collect sysinfo* and downloads.
+  * **An interrupted install is not undone.** Packages can be half installed (`dpkg --configure -a` or `rpm -Va` help to check), and an interrupted reinstall can leave the machine without an agent; the tool says so. Run it again to finish. A lost SSH session now always stops the install, cleanly; before, it could also go on unseen or be cut off by the system. Over SSH, start the tool in `tmux` or `screen`, or use `nohup` or `setsid` in `cli` mode, see *Long installs over SSH*.
+  * **Lock file:** the Acronis installer does not start while `/tmp/trueimage_inst.lock` exists. If the stopped installer left it behind, the tool removes it, but only when it holds the process number of the installer that this run started and that has ended. If a later install still says that the lock file is found, check that no installer is running (`pgrep -af 'AgentFor.*Linux'` prints nothing), then remove it: `sudo rm /tmp/trueimage_inst.lock`.
+  * `kill -9` on the tool cannot be caught: the installer then goes on, as before. A signal during acropsh or the CVT port checker takes effect when that program ends (CVT: at most 5 minutes).
+* **Installer checked before use (H7)**: whatever the portal sent was run as root, even a web page, and *Reinstall* removed the working agent before the new installer had shown that it is usable. Now the private copy of every installer (download, local file, `ACRONIS_BIN`, also in `manual` mode) is checked before its first start: not empty, the file format of the Acronis Linux installer, complete according to the sizes it states itself, a Linux program inside with the MD5 that the file states, and made for this CPU. A file that fails is not run and not kept, and on *Reinstall* the current agent stays. *Reinstall* also asks (default No) before it removes the agent if the new installer does not answer a test start.
+  * The format was taken from the current agent (26.11, x86_64). If another version is built differently, the tool refuses it, says why and changes nothing. In that case run that `.bin` by hand, and please report it.
+* **Esc cancels everywhere (H8)**: in text and password prompts Esc was taken as text. Esc and Enter at the token prompt of *Reinstall* removed the agent and passed a broken token on. Esc now cancels every prompt at once, before anything is changed, also at "Enable installer verbose debug log?", the registration-server and filter prompts, and the SSH password of *Transfer outputs*, where it used to mean "go on without". `q` does the same in menus and Yes/No questions. Both also work when only the output is piped (`| tee log`); there, press Enter after `q`. A registration token with control or non-ASCII characters is refused before anything is changed, also in `cli` mode. In text prompts, arrow keys no longer leave `^[[D` in the text; Backspace, Ctrl-U and Ctrl-W work as before.
 
-**Known, not yet fixed (tracked separately):**
-
-* **H4** — the version list and the file list are fetched again *without* checking the certificate if the first try fails. Someone who controls the network or the proxy can therefore forge these lists, for example to make the tool install an older version. The `.bin` itself is downloaded with a certificate check from an `https` portal, so it still comes from the real server. Removing the retry belongs to H4.
+**How far a download can be trusted:** the tool proves that the installer came unchanged from the portal, because the certificate is checked, and that it is complete. It does not prove that Acronis made the file. We found no checksum or signature that Acronis publishes for the Linux `.bin`, and a checksum on the portal itself would come from the same server, so the tool does not pretend to check one. Whoever controls the portal, or a CA in your system's trust store, could still deliver a changed installer. The SHA-256 of every downloaded installer is in the install log, so you can compare it between machines or ask Acronis support.
 
 </details>
 

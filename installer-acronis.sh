@@ -425,7 +425,9 @@ _ui_sym() {
 # ---- select ------------------------------------------------------------
 # ui_select OUTVAR "message" DEFAULT_INDEX "key|label|hint" ...
 #   key  = optional one-letter shortcut (selects immediately)
-#   sets OUTVAR to the chosen index; returns 1 on Esc / EOF (cancelled)
+#   sets OUTVAR to the chosen index; returns 1 on Esc, or q if no item has that
+#   shortcut (cancelled), 2 when the
+#   input has ended: a menu that is shown again must then stop, not loop
 _ui_opt() {   # idx cur key label hint cols labelwidth
   local _i=$1 _c=$2 _k=$3 _l=$4 _h=$5 _cols=$6 _lw=${7:-0} _room
   _room=$(( _cols - 8 - (${#_k} ? 2 : 0) ))
@@ -468,8 +470,12 @@ ui_select() {
       ui_line "$((_i+1))) $_l${_h:+  - $_h}"
     done
     while :; do
-      read -rp "$S_BAR  number [$((_cur+1))]: " _num || return 1
+      _ui_plain _num 0 "$S_BAR  number [$((_cur+1))]: " || { _i=$?; echo; ui_line "cancelled"; return "$_i"; }
       [[ -z $_num ]] && _num=$((_cur+1))
+      if [[ $_num == [qQ] ]]; then   # as in the drawn menu: the item with that key, else cancel
+        for _i in "${!_opts[@]}"; do [[ ${_opts[$_i]} == [qQ]'|'* ]] && _num=$((_i+1)); done
+        [[ $_num == [qQ] ]] && { ui_line "cancelled"; return 1; }
+      fi
       [[ $_num =~ ^[0-9]+$ ]] && (( _num >= 1 && _num <= _n )) && break
     done
     printf -v "$_var" '%s' "$((_num-1))"
@@ -498,7 +504,7 @@ ui_select() {
     _foot="up/down move ${S_DOT} enter select ${S_DOT} esc cancel"
     (( _n > _vis )) && _foot="$((_cur+1))/$_n ${S_DOT} $_foot"
     printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_END" "$RESET" "$DIM" "$_foot" "$RESET"
-    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1; }
+    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 2; }
     case $_key in
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
@@ -520,6 +526,7 @@ ui_select() {
         done
         if (( _hit >= 0 )); then _cur=$_hit; break; fi
         case $_key in
+          q|Q) _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
           k) (( _cur = _cur > 0 ? _cur - 1 : _n - 1 ));;
           j) (( _cur = _cur < _n - 1 ? _cur + 1 : 0 ));;
         esac;;
@@ -532,15 +539,74 @@ ui_select() {
 }
 
 # ---- text / password ----------------------------------------------------
+# _ui_read OUTVAR secret(0|1)  one line from the terminal; 1 = Esc, 2 = Ctrl-D
+#   or the terminal is gone
+#   The line mode of the terminal would only hand Esc over together with Enter,
+#   as a part of the text. So the keys are read one by one: Esc alone cancels at
+#   once; arrow keys and paste marks (Esc [ ...) are skipped.
+_ui_read() {
+  local _out=$1 _hide=$2 _k _s='' _i _rc=0
+  TTY_SAVE=$(stty -g 2>/dev/null)
+  stty -icanon -echo min 1 time 0 2>/dev/null   # also between two keys: a pasted token must not show up
+  while :; do
+    IFS= read -rsn1 _k || { _rc=2; break; }
+    case $_k in
+      ''|$'\r') break;;
+      $'\e')
+        _k=''; IFS= read -rsn1 -t 0.05 _k || true
+        [[ $_k == '[' || $_k == O ]] || { _rc=1; break; }
+        _i=0
+        while (( _i++ < 32 )); do
+          _k=''; IFS= read -rsn1 -t 0.05 _k || { _rc=1; break 2; }
+          [[ $_k == [[:alpha:]~] ]] && break
+        done;;
+      $'\x7f'|$'\b')
+        [[ -n $_s ]] || continue
+        _s=${_s%?}; (( _hide )) || printf '\b \b';;
+      $'\x15'|$'\x17')   # Ctrl-U: whole line, Ctrl-W: last word
+        _i=${#_s}
+        if [[ $_k == $'\x15' ]]; then _s=''
+        else _s=${_s%"${_s##*[![:space:]]}"}; _s=${_s%"${_s##*[[:space:]]}"}; fi
+        (( _hide )) || while (( _i-- > ${#_s} )); do printf '\b \b'; done;;
+      $'\x04') [[ -n $_s ]] || { _rc=2; break; };;
+      [[:cntrl:]]) ;;
+      *) _s+=$_k; (( _hide )) || printf '%s' "$_k";;
+    esac
+  done
+  [[ -n $TTY_SAVE ]] && stty "$TTY_SAVE" 2>/dev/null
+  TTY_SAVE=''
+  echo
+  printf -v "$_out" '%s' "$_s"
+  return "$_rc"
+}
+# _ui_plain OUTVAR secret(0|1) "prompt"  one answer for the plain prompts: the
+#   output is piped or there is no terminal. 1 = Esc, 2 = end of input. With
+#   "| tee log" the keyboard is still a terminal, so Esc must cancel there too.
+#   What is typed goes to stderr, like the prompt, not into the piped output.
+_ui_plain() {
+  local _pv='' _prc=0
+  if [[ -t 0 ]]; then
+    printf '%s' "$3" >&2
+    _ui_read _pv "$2" >&2 || { _prc=$?; _pv=''; }
+    # no spaces around it, as below; not with <<<, that can be a file on disk
+    _pv=${_pv#"${_pv%%[![:space:]]*}"}; _pv=${_pv%"${_pv##*[![:space:]]}"}
+  else
+    read -r _pv || _prc=2    # the last line may have no line end: the caller decides
+    (( $2 )) && echo
+    [[ $_pv == *$'\e'* ]] && _pv='' _prc=1
+  fi
+  printf -v "$1" '%s' "$_pv"
+  return "$_prc"
+}
+
 # ui_text OUTVAR "message" [default] [required 0|1] [hint] [secret 0|1]
-#   returns 1 on EOF (Ctrl-D)
+#   returns 1 on Esc or end of input (Ctrl-D): the caller must cancel, not go on
 ui_text() {
   local _var=$1 _msg=$2 _def=${3:-} _req=${4:-0} _ph=${5:-} _sec=${6:-0}
   local _val='' _typed='' _extra=0 _cols _up _shown
   ui_bar
   if (( ! UI_TTY )); then
-    if (( _sec )); then read -rsp "$_msg: " _typed || return 1; echo
-    else read -rp "$_msg${_def:+ [$_def]}: " _typed || return 1; fi
+    _ui_plain _typed "$_sec" "$_msg${_def:+ [$_def]}: " || { echo; ui_line "cancelled"; return 1; }
     _val=${_typed:-$_def}
     [[ $_req == 1 && -z $_val ]] && return 1
     printf -v "$_var" '%s' "$_val"
@@ -550,12 +616,8 @@ ui_text() {
   while :; do
     printf '%s%s%s  %s%s%s%s\n' "$CYAN" "$S_ACTIVE" "$RESET" "$BOLD" "$_msg" "$RESET" "${_def:+ $DIM($_def)$RESET}"
     [[ -n $_ph ]] && printf '%s%s%s  %s%s%s\n' "$CYAN" "$S_BAR" "$RESET" "$DIM" "$_ph" "$RESET"
-    if (( _sec )); then
-      IFS= read -rsp "$CYAN$S_BAR$RESET  " _typed || { echo; return 1; }
-      echo
-    else
-      IFS= read -rp "$CYAN$S_BAR$RESET  " _typed || { echo; return 1; }
-    fi
+    printf '%s' "$CYAN$S_BAR$RESET  "
+    _ui_read _typed "$_sec" || { ui_line "${DIM}cancelled${RESET}"; return 1; }
     _val=${_typed:-$_def}
     # rows to erase: header + hint + input line (wrap-aware) + old error lines
     _up=$(( $(_ui_nlines $(( 3 + ${#_msg} + (${#_def} ? ${#_def} + 3 : 0) )) "$_cols") \
@@ -586,16 +648,19 @@ ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 
 # ---- confirm -------------------------------------------------------------
 # ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
-#   y / n keys answer at once, arrows/tab toggle, enter accepts; Esc = n
+#   y / n keys answer at once, arrows/tab toggle, enter accepts
+#   Esc, q and end of input = n and return 1, never the default. Where n means
+#   "go on", the caller must stop on 1.
 ui_confirm() {
-  local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a
+  local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a _rc=0
   [[ $_def == y ]] && _cur=0 || _cur=1
   ui_bar
   if (( ! UI_TTY )); then
-    read -rp "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " _a || _a=''
+    _ui_plain _a 0 "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " || [[ -n $_a ]] || { _a=n _rc=1; echo; }
+    [[ $_a == [qQ] ]] && _a=n _rc=1
     _a=${_a:-$_def}
     [[ $_a =~ ^[Yy]([Ee][Ss])?$ ]] && printf -v "$_var" y || printf -v "$_var" n
-    return 0
+    return "$_rc"
   fi
   ui_cursor_hide
   local _drawn=0 _y _n
@@ -609,17 +674,18 @@ ui_confirm() {
       _y="$DIM$S_OFF Yes$RESET"; _n="$GREEN$S_ON$RESET No"
     fi
     printf '\r\033[K%s%s%s  %s %s/ %s\n' "$CYAN" "$S_BAR" "$RESET" "$_y" "$DIM" "$RESET$_n"
-    IFS= read -rsn1 _key || { _cur=1; break; }
+    IFS= read -rsn1 _key || { _cur=1 _rc=1; break; }
     case $_key in
       y|Y) _cur=0; break;;
       n|N) _cur=1; break;;
+      q|Q) _cur=1 _rc=1; break;;
       ''|' ') break;;
       $'\t'|h|l) _cur=$(( 1 - _cur ));;
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
         case $_rest in
           '[A'|'[B'|'[C'|'[D'|'OA'|'OB'|'OC'|'OD') _cur=$(( 1 - _cur ));;
-          '') _cur=1; break;;
+          '') _cur=1 _rc=1; break;;
         esac;;
     esac
   done
@@ -627,6 +693,7 @@ ui_confirm() {
   ui_line "$DIM$( (( _cur == 0 )) && echo Yes || echo No )$RESET"
   ui_cursor_show
   (( _cur == 0 )) && printf -v "$_var" y || printf -v "$_var" n
+  return "$_rc"
 }
 
 # ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
@@ -678,9 +745,9 @@ run_bg() {
   local label=$1; shift
   local t0=$SECONDS rc pid out
   out=$(mktemp); CLEANUP_FILES+=("$out")
-  "$@" >"$out" 2>&1 & pid=$!
+  "$@" >"$out" 2>&1 & pid=$!; BG_PID=$pid
   spinner "$pid" "$label"
-  wait "$pid"; rc=$?
+  wait "$pid"; rc=$?; BG_PID=''
   if (( rc == 0 )); then
     printf '%s%s%s  %s %s%ds%s\n' "$GREEN" "$S_DONE" "$RESET" "$label" "$DIM" "$((SECONDS-t0))" "$RESET"
   else
@@ -701,12 +768,34 @@ pause() {
 
 # 3.0.0: files that must never outlive the script (token options-file,
 # askpass helper, staging dirs) — removed on ANY exit, Ctrl-C included
-CLEANUP_FILES=() BG_PID=''   # BG_PID: background helper that must not outlive us
+CLEANUP_FILES=() BG_PID=''   # BG_PID: background program that must not outlive us
+TTY_SAVE=''                  # terminal settings to restore (stty -g)
+STOP_WAIT=60                 # seconds a program gets to end by itself before it is killed
+STOP_GRACE=0                 # after Ctrl-C: seconds before the first TERM
+VENDOR_LOCK=/tmp/trueimage_inst.lock   # of the Acronis wrapper: holds its PID
 LIVE_LOG='' LIVE_NAME=''     # log still being written, copied to the output folder on exit
 on_exit() {
-  local f
+  local f inst=${I_PID:-}
+  # The terminal may be gone (PIPE), and a second Ctrl-C must not cut this short
+  trap '' INT TERM HUP PIPE
+  [[ -n $TTY_SAVE ]] && stty "$TTY_SAVE" 2>/dev/null
   ui_cursor_show
-  [[ -n $BG_PID ]] && kill "$BG_PID" 2>/dev/null && wait "$BG_PID" 2>/dev/null
+  if [[ -n $inst ]]; then
+    warn "Stopping the installer ... (up to $STOP_WAIT s, please wait)"
+    _stop_tree "$inst"
+    sleep 0.3   # let the output pipe drain
+    log_msg "Interrupted: the installer was stopped, the install is not complete"
+    audit "install: interrupted, installer stopped"
+    _save_run_files
+    error "The installer was stopped, the install is NOT complete"
+    [[ ${REINSTALL:-0} == 2 ]] && ui_line "The old agent is already removed. Its config & registration are still on disk."
+    ui_line "Run it again when you are ready.${I_LOG_ROOT:+ Log: $I_LOG_ROOT}"
+  elif [[ ${REINSTALL:-0} == 2 && -n $BG_PID ]]; then
+    warn "Interrupted while the old agent was being removed: it may be partly removed"
+    ui_line "Its config & registration are kept. Run Reinstall or Install agent again."
+  fi
+  # download, component list, uninstaller, ...
+  if [[ -n $BG_PID ]]; then _stop_tree "$BG_PID"; wait "$BG_PID" 2>/dev/null; fi
   [[ -n ${I_LOG:-} ]] && _sync_log
   [[ -n $LIVE_LOG ]] && _publish "$LIVE_LOG" "$LIVE_NAME"
   for f in ${CLEANUP_FILES[@]+"${CLEANUP_FILES[@]}"}; do
@@ -714,10 +803,82 @@ on_exit() {
     if [[ -f $f ]] && command -v shred >/dev/null 2>&1; then shred -u "$f" 2>/dev/null || rm -f "$f"
     else rm -rf "$f"; fi
   done
-  for f in ${PRIVATE_DIRS[@]+"${PRIVATE_DIRS[@]}"}; do _drop_private "$f" "${I_PID:-}"; done
+  for f in ${PRIVATE_DIRS[@]+"${PRIVATE_DIRS[@]}"}; do _drop_private "$f" "$inst"; done
 }
+_interrupted() { trap '' INT TERM HUP PIPE; echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit "$1"; }
 trap on_exit EXIT
-trap 'echo; _ui_sym "$RED" "$S_CANCEL" "Interrupted"; exit 130' INT TERM
+# Ctrl-C reaches the programs directly as well, so they may be cleaning up already
+trap 'STOP_GRACE=2; _interrupted 130' INT
+trap '_interrupted 130' TERM
+trap '_interrupted 129' HUP
+
+# Sets TREE to the given processes and everything they started, as pid:starttime
+# (a PID alone could be reused). Zombies do not count.
+_tree() {   # pid[:starttime]... -> TREE, every parent before its children
+  local f s p more=1
+  local -a a
+  local -A par=() id=() in=()
+  TREE=()
+  for f in /proc/[0-9]*/stat; do
+    { IFS= read -r s < "$f"; } 2>/dev/null || continue
+    p=${s%% *}
+    read -ra a <<< "${s##*) }"   # after the name: state ppid ... starttime = field 22
+    [[ ${#a[@]} -ge 20 && ${a[0]} != [ZX] ]] || continue
+    par[$p]=${a[1]} id[$p]=$p:${a[19]}
+  done
+  for f in "$@"; do
+    p=${f%%:*}; s=${id[$p]:-}
+    [[ -n $s && ( $f == "$p" || $f == "$s" ) && -z ${in[$p]:-} ]] && { in[$p]=1; TREE+=("$s"); }
+  done
+  while (( more )); do
+    more=0
+    for p in "${!par[@]}"; do
+      [[ -z ${in[$p]:-} && -n ${in[${par[$p]}]:-} ]] && { in[$p]=1; more=1; TREE+=("${id[$p]}"); }
+    done
+  done
+}
+# The Acronis wrapper does not start while its lock file exists, and it could
+# not remove the file if it was killed, or if a second Ctrl-C hit its rm. So
+# remove the file, but only if it holds the PID of the wrapper that this run
+# started and that has just ended: then it cannot belong to another install.
+_drop_vendor_lock() {   # pid
+  local o p
+  o=$(stat -c '%f|%u|%s' -- "$VENDOR_LOCK" 2>/dev/null) || return 0
+  # a regular file (mode 8...) of root, so no other user can swap it in /tmp for a FIFO or a link
+  [[ $o =~ ^8[0-9a-f]{3}\|0\|[0-9]{1,2}$ ]] || return 0
+  p=$(timeout 2 head -c 32 -- "$VENDOR_LOCK" 2>/dev/null)
+  [[ $p == "$1" ]] || return 0
+  rm -f -- "$VENDOR_LOCK" && log_msg "Removed the lock file of the stopped installer: $VENDOR_LOCK"
+}
+# Ends a program and all it started. The Acronis wrapper is a shell: it acts on
+# TERM only after its child has ended, so every process gets the signal, parents
+# first: else the wrapper could go on with its next step when the child ends. What
+# starts later is probably its cleanup (rm of the lock file), so that gets 5 s
+# before its own TERM. What still runs after STOP_WAIT seconds is killed, the
+# first process last. The lock file is looked at only when all have ended.
+_stop_tree() {   # pid
+  local t0=$SECONDS p first=1 known=("$1")
+  local -a TREE=()
+  local -A due=()   # when to send TERM, "sent" = done
+  while :; do
+    _tree "${known[@]}"
+    (( ${#TREE[@]} )) || { _drop_vendor_lock "$1"; return 0; }
+    for p in "${TREE[@]}"; do
+      [[ -n ${due[$p]:-} ]] || due[$p]=$(( SECONDS + (first ? STOP_GRACE : 5) ))
+    done
+    known=("${TREE[@]}") first=0
+    for p in "${TREE[@]}"; do
+      if (( SECONDS - t0 >= STOP_WAIT )); then
+        [[ ${p%%:*} == "$1" ]] && (( ${#TREE[@]} > 1 || SECONDS - t0 < STOP_WAIT + 3 )) && continue
+        kill -KILL "${p%%:*}" 2>/dev/null
+      elif [[ ${due[$p]} != sent && $SECONDS -ge ${due[$p]} ]]; then
+        due[$p]=sent; kill -TERM "${p%%:*}" 2>/dev/null; kill -CONT "${p%%:*}" 2>/dev/null
+      fi
+    done
+    (( SECONDS - t0 >= STOP_WAIT + 10 )) && return 1   # hangs in the kernel
+    sleep 0.2
+  done
+}
 
 # Trust checks for a local file that root is about to run. The output dir is
 # in the sudo user's home, so they can always rename it and put another one
@@ -865,6 +1026,17 @@ _private_exec() {   # private-dir vendor|clean program [args]
     PATH=$SYS_PATH "$@"
 }
 _vendor_exec() { _private_exec "${I_RUN%/*}" vendor "$I_RUN" "$@"; }
+# The same on the terminal, for the Acronis wizard. It runs in the background of
+# this script (still in the foreground of the terminal), because bash acts on a
+# signal only after a foreground program has ended. trap -: Ctrl-C is ignored in
+# the background otherwise (bash 4.2 leaves it ignored; the script stops it then).
+_vendor_tty() {
+  local rc
+  [[ -t 0 ]] && TTY_SAVE=$(stty -g 2>/dev/null)
+  ( trap - INT QUIT; _vendor_exec "$@" ) <&0 & I_PID=$!
+  wait "$I_PID"; rc=$?; I_PID='' TTY_SAVE=''
+  return "$rc"
+}
 
 # Goes into the output folder and stays there: "." cannot be swapped any more.
 # It must be the real folder, not a link, and belong to root or the user. Sets
@@ -1265,7 +1437,7 @@ MENU_ITEMS=(
 LAST_MENU=0
 
 show_main_menu() {
-  local t0 ms host agent portal sel key
+  local t0 ms host agent portal sel key rc
   t0=$(date +%s%N)
   host=$(status_host); agent=$(status_agent); portal=$(status_portal)
   ms=$(( ($(date +%s%N) - t0) / 1000000 ))
@@ -1278,7 +1450,14 @@ show_main_menu() {
   ui_line "${GREEN}${S_ARROW}${RESET}  ${BOLD}Portal${RESET}   $portal"
   ui_line "${DIM}${S_ARROW}  $(TZ=Asia/Jakarta date '+%a %d %b %Y %H:%M') WIB ${S_DOT} ready in ${RESET}${BOLD}${ms} ms${RESET}"
 
-  ui_select sel "What do you want to do?" "$LAST_MENU" "${MENU_ITEMS[@]}" || return 0
+  ui_select sel "What do you want to do?" "$LAST_MENU" "${MENU_ITEMS[@]}"; rc=$?
+  if (( rc == 2 )); then
+    audit "MENU: end of input"
+    error "The input has ended, so the menu cannot go on"
+    ui_line "The menu needs a terminal. Without one, use ACRONIS_MODE=cli (with sudo: sudo -E)."
+    exit 1
+  fi
+  (( rc )) && return 0
   LAST_MENU=$sel
   key=${MENU_ITEMS[$sel]%%|*}
   case "$key" in
@@ -1305,9 +1484,9 @@ show_main_menu() {
 # plain su can keep HOME and the variables of the user, and a ~/.curlrc or
 # ~/.wgetrc can write any file. So: no config files, HOME of root, and only
 # the variables listed here. Proxies stay, many servers need them; the CA
-# certificates are always those of the system. So a proxy cannot fake what curl
-# downloads over https (.bin, CVT, acropsh). It can fake the version and file
-# lists: fetch_page retries without checking the certificate.
+# certificates are always those of the system and always checked, and nothing is
+# fetched without https, not even after a redirect. So neither a proxy nor the
+# network can fake a page or a download.
 # Never returns: call it in a subshell, then $! is curl or wget itself.
 _fetch() {   # curl|wget args
   local p=$1 v; shift
@@ -1318,22 +1497,55 @@ _fetch() {   # curl|wget args
     esac
   done
   export HOME=/root
-  [[ $p == curl ]] && exec curl -q "$@"   # -q only works as the first option
+  [[ $p == curl ]] && exec curl -q --proto '=https' "$@"   # -q only works as the first option
+  set -- --max-redirect=0 "$@"   # wget cannot limit redirects to https
   wget --no-config --version >/dev/null 2>&1 && exec wget --no-config "$@"
   export WGETRC=/dev/null   # wget 1.14 (CentOS 7) has no --no-config
   exec wget "$@"
 }
-# wget with --no-check-certificate fallback (self-signed on some tenants).
-# Known gap (H4): whoever controls the network or the proxy can then forge these
-# lists, for example to offer only an old version.
-fetch_page() {
-  local url=$1 out
-  out=$(_fetch wget -qO- "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
-  out=$(_fetch wget -qO- --no-check-certificate "$url" 2>/dev/null) && { printf '%s' "$out"; return 0; }
-  return 1
+# Version and file lists of a portal. Never a second try without checking the
+# certificate: whoever controls the network could then forge these lists, for
+# example to offer only an old version. Returns 5 for a bad certificate.
+# Redirects are followed one by one, and only to a plain https address on the
+# same host (any port): never to http, to another host, or with a query.
+# Without curl there are none, wget cannot limit them.
+# Runs under run_bg: what it prints is shown if it fails.
+fetch_page() {   # url file
+  local url=$1 rc r code next host hop=0
+  if ! command -v curl >/dev/null 2>&1; then
+    _fetch wget -qO "$2" "$url" 2>/dev/null; return
+  fi
+  host=$(_url_host "$url")
+  while (( hop++ < 6 )); do
+    : > "$2"   # curl leaves the file alone when the answer is empty
+    r=$(_fetch curl -s --retry 3 --connect-timeout 15 --max-time 300 -o "$2" -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null); rc=$?
+    [[ $rc == 60 || $rc == 77 ]] && return 5
+    (( rc == 0 )) || return "$rc"
+    code=${r%% *} next=${r#* }
+    case $code in
+      2??) return 0;;
+      301|302|303|307|308) ;;
+      *) echo "The server answered with HTTP code $code"; return 22;;
+    esac
+    : > "$2"
+    if ! _url_ok "${next%/}" || [[ $(_url_host "$next") != "$host" ]]; then
+      next=$(LC_ALL=C; printf '%s' "${next//[^[:print:]]/?}")
+      echo "Redirect refused: ${next:0:200}"
+      echo "Only https addresses on $host are followed. For another host, enter its https address as the portal."
+      return 47
+    fi
+    url=$next
+  done
+  echo "Too many redirects"
+  return 47
 }
-# 3.0.0: file variant so the fetch can run under run_bg (spinner)
-fetch_page_to() { fetch_page "$1" > "$2"; }
+_url_host() { local u=${1#*://}; u=${u%%/*}; u=${u%%:*}; printf '%s' "${u,,}"; }
+# Download base URL of a portal: https://host[:port][/path], nothing else (no
+# user name, no query, no "..", no characters that mean something elsewhere).
+_url_ok() {
+  local LC_ALL=C
+  [[ $1 =~ ^https://[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?(:[0-9]{1,5})?(/[A-Za-z0-9._~+-]+)*$ && $1/ != */../* && $1/ != */./* ]]
+}
 
 ##############  DOWNLOAD HELPER  ##############
 _ui_human() { numfmt --to=iec "$1" 2>/dev/null || echo "${1}B"; }
@@ -1384,7 +1596,8 @@ download() {
   (( UI_TTY )) && printf '\r\033[K'
   ui_cursor_show
   got=$(stat -c%s "$dest.tmp" 2>/dev/null || echo 0)
-  if [[ $rc -ne 0 || ( ${expected:-0} -gt 0 && $got -ne $expected ) ]]; then
+  # an empty file: wget2 (Fedora) ends with 0 when it does not follow a redirect
+  if [[ $rc -ne 0 || $got -eq 0 || ( ${expected:-0} -gt 0 && $got -ne $expected ) ]]; then
     rm -f "$dest.tmp"
     printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
       "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
@@ -1411,6 +1624,57 @@ UNINSTALLER=/usr/lib/Acronis/BackupAndRecovery/uninstall/uninstall
 # I_BIN = the installer file the user sees, never executed. I_RUN = what is
 # executed: the copy or the download in the private folder.
 drop_run_copy() { [[ -n $I_RUN && $I_RUN != "$I_BIN" ]] && _drop_private "${I_RUN%/*}" "$I_PID"; I_RUN=''; return 0; }
+
+# Is this an Acronis installer for Linux, and all of it? Checked on the private
+# copy, before the first start and before a reinstall removes anything. The .bin
+# is not an ELF file but a shell script of one block (BS bytes) with the program
+# (ELF) behind it, and then the packages:
+#   #!/bin/bash              let INSTALLER_SIZE=<bytes of the program>
+#   let BS=4096              let INSTALLER_DATA_SIZE=<bytes of the packages>
+#   INSTALLER_MD5="..."      MPLATFORM="x86_64"
+# The script itself only logs a wrong MD5 and goes on. This finds a web page, a
+# cut or damaged file and the wrong CPU. It does not prove who made the file.
+# INSTALLER_DATA_MD5 is not used: which bytes it covers is not known.
+_magic() { od -An -tx1 -N4 | tr -d ' \n'; }   # 7f454c46 = ELF
+_installer_ok() {   # file
+  local LC_ALL=C f=$1 h l size inst='' data='' bs='' md5='' plat='' need sum
+  size=$(stat -c%s -- "$f" 2>/dev/null) || { _no "it cannot be read"; return 1; }
+  (( size > 0 )) || { _no "the file is empty"; return 1; }
+  (( size >= 1048576 )) || { _no "it is too small for an installer ($size bytes)"; return 1; }
+  [[ $(head -c 2 -- "$f" | od -An -tx1 | tr -d ' \n') == 2321 ]] \
+    || { _no "it is not an Acronis installer for Linux (wrong file type)"; return 1; }
+  h=$(head -c 4096 -- "$f" | tr -d '\0')
+  while IFS= read -r l; do
+    if   [[ -z $inst && $l =~ ^(let\ )?INSTALLER_SIZE=([1-9][0-9]{0,11})$ ]];      then inst=${BASH_REMATCH[2]}
+    elif [[ -z $data && $l =~ ^(let\ )?INSTALLER_DATA_SIZE=([0-9]{1,12})$ ]];      then data=$(( 10#${BASH_REMATCH[2]} ))
+    elif [[ -z $bs && $l =~ ^(let\ )?BS=([1-9][0-9]{2,6})$ ]];                     then bs=${BASH_REMATCH[2]}
+    elif [[ -z $md5 && $l =~ ^INSTALLER_MD5=\"?([0-9a-f]{32})\"?$ ]];              then md5=${BASH_REMATCH[1]}
+    elif [[ -z $plat && $l =~ ^MPLATFORM=\"?([A-Za-z0-9_]+)\"?$ ]];                then plat=${BASH_REMATCH[1]}
+    fi
+  done <<< "$h"
+  [[ -n $inst && -n $data && -n $bs ]] \
+    || { _no "it is not an Acronis installer for Linux (unknown format)"; return 1; }
+  need=$(( bs + (inst + bs - 1) / bs * bs + data ))   # the real file is a few KB longer
+  (( size >= need )) || { _no "it is not complete: $size of at least $need bytes"; return 1; }
+  [[ $(tail -c "+$((bs + 1))" -- "$f" 2>/dev/null | _magic) == 7f454c46 ]] \
+    || { _no "it is damaged (no program inside)"; return 1; }
+  # the same comparison as in the script, which would end the install with it
+  if [[ -n $plat && $h == *"X\"\$MPLATFORM\" != X\"\$PLATFORM\""* && $plat != "$(uname -m)" ]]; then
+    _no "it is for $plat, this machine is $(uname -m)"; return 1
+  fi
+  if [[ -n $md5 ]]; then
+    sum=$(tail -c "+$((bs + 1))" -- "$f" 2>/dev/null | head -c "$inst" | md5sum 2>/dev/null); sum=${sum%% *}
+    # no result: md5sum may be blocked (FIPS)
+    [[ ${#sum} != 32 || $sum == "$md5" ]] || { _no "it is damaged (wrong MD5 of the program inside)"; return 1; }
+  fi
+  return 0
+}
+_bin_refused() {   # name
+  error "Not a usable installer: $1"
+  ui_line "reason: $TRUST_WHY"
+  log_msg "ERROR: installer refused: $TRUST_WHY"
+  audit "install: refused $1 ($TRUST_WHY)"
+}
 
 # The install log is written to I_LOG_ROOT in /var/log, which only root can read.
 # I_LOG in the output folder is the copy for the user: _sync_log adds what is new.
@@ -1449,6 +1713,8 @@ find_local_installers() {
   done | sort -rn | cut -d' ' -f2-
 }
 
+# only printable ASCII?
+_token_ok() { local LC_ALL=C; [[ $1 != *[^[:print:]]* ]]; }
 install_prepare() {
   I_LOG="$OUT_DIR/acronis-install-$(hostname)-$(date +%F-%H-%M).log"
   I_LOG_ROOT="/var/log/$(basename -- "$I_LOG" .log)-$$.log"
@@ -1536,6 +1802,7 @@ install_prepare() {
       return 1
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
+    _installer_ok "$I_RUN" || { _bin_refused "$I_BIN"; return 1; }
     success "Using local installer: $(basename "$I_BIN") ${DIM}($(_ui_human "$(stat -c%s "$I_BIN")"))${RESET}"
     log_msg "Installer: local $I_BIN"
     audit "install: local installer $I_BIN"
@@ -1548,11 +1815,11 @@ install_prepare() {
       local p_in=${ACRONIS_PORTAL:-1}
       if [[ $p_in =~ ^[0-9]+$ ]] && (( p_in >= 1 && p_in <= ${#PORTALS[@]} )); then
         IFS='|' read -r _ DL I_RAIN <<< "${PORTALS[$((p_in-1))]}"
-      elif [[ $p_in == *"://"* ]]; then
+      elif _url_ok "${p_in%/}"; then
         DL=${p_in%/}
         I_RAIN=${ACRONIS_RAIN:-}; I_RAIN=${I_RAIN%/}   # 3.0.0: was unbound under set -u
       else
-        error "ACRONIS_PORTAL must be a preset number (1) or a full URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
+        error "ACRONIS_PORTAL must be a preset number (1) or a full https:// URL"; log_msg "ERROR: bad ACRONIS_PORTAL"; return 1
       fi
       info "Portal: $DL${I_RAIN:+ (reg: $I_RAIN)}"
     else
@@ -1567,10 +1834,11 @@ install_prepare() {
         while :; do
           ui_text DL "Download base URL" "" 1 "e.g. https://portal.example.com/download/u/baas/4.0" \
             || { warn "Install cancelled"; return 1; }
-          [[ $DL == http*://* ]] && break
-          warn "URL must start with http:// or https://"
+          _url_ok "${DL%/}" && break
+          warn "Use only https://<host>[:port]/<path>, letters, digits and . _ ~ + - (http is not safe: root runs the download)"
         done
-        ui_text I_RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" || I_RAIN=""
+        ui_text I_RAIN "Registration server override (-C)" "" 0 "Enter = use the .bin built-in" \
+          || { warn "Install cancelled"; return 1; }
         I_RAIN=${I_RAIN%/}
       fi
     fi
@@ -1581,11 +1849,11 @@ install_prepare() {
     # version
     step "Version"
     local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
-    run_bg "Fetching versions from $DL" fetch_page_to "$DL/" "$tmpf" \
-      || { error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
+    run_bg "Fetching versions from $DL" fetch_page "$DL/" "$tmpf" \
+      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
     page=$(<"$tmpf")
     local -a vers=()
-    mapfile -t vers < <(grep -oP 'href="\K[0-9]+\.[0-9]+\.[0-9]+(?=/)' <<<"$page" | sort -uVr)
+    mapfile -t vers < <(grep -oP 'href="\K[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?=/")' <<<"$page" | sort -uVr)
     [[ ${#vers[@]} -eq 0 ]] && { error "No version found on $DL"; return 1; }
 
     local DL_VERSION i
@@ -1612,11 +1880,12 @@ install_prepare() {
     # installer list
     step "Installer files"
     local BASE_URL="$DL/$DL_VERSION"
-    run_bg "Scanning installers" fetch_page_to "$BASE_URL/" "$tmpf" \
-      || { error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
+    run_bg "Scanning installers" fetch_page "$BASE_URL/" "$tmpf" \
+      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
     page=$(<"$tmpf")
     local -a installers=()
-    mapfile -t installers < <(grep -oP 'href="\K[^\"]+\.(bin|exe|dmg|spk)(?=\")' <<<"$page" | sort -uV)
+    # plain file names only: no path, no other host, nothing for the terminal
+    mapfile -t installers < <(LC_ALL=C grep -oP 'href="\K[A-Za-z0-9][A-Za-z0-9._+-]{0,199}\.(bin|exe|dmg|spk)(?=")' <<<"$page" | sort -uV)
     [[ ${#installers[@]} -eq 0 ]] && { error "No installer found"; return 1; }
 
     # architecture auto-select (2.4.3)
@@ -1647,7 +1916,7 @@ install_prepare() {
       warn "No automatic match for arch '$arch' — manual selection (${#installers[@]} files)"
       local keyword
       local -a filtered=("${installers[@]}")
-      ui_text keyword "Filter keyword" "" 0 "Enter = show all" || keyword=""
+      ui_text keyword "Filter keyword" "" 0 "Enter = show all" || { warn "Install cancelled"; return 1; }
       if [[ -n $keyword ]]; then
         mapfile -t filtered < <(printf '%s\n' "${installers[@]}" | grep -iF -- "$keyword" || true)
         [[ ${#filtered[@]} -eq 0 ]] && { warn "Nothing matches '$keyword' — showing all"; filtered=("${installers[@]}"); }
@@ -1679,6 +1948,7 @@ install_prepare() {
       ui_line "${DIM}calculating SHA-256 ...${RESET}"
       COPY_SHA=$(sha256sum < "$I_RUN"); COPY_SHA=${COPY_SHA%% *}
       log_msg "Download completed ($COPY_SIZE bytes, SHA-256 $COPY_SHA)"
+      _installer_ok "$I_RUN" || { _bin_refused "$name"; return 1; }
       I_BIN=$OUT_DIR/$name
       _publish "$I_RUN" "$name" "$OUT_DIR" root || log_msg "No copy of the installer in $OUT_DIR"
     else
@@ -1702,6 +1972,15 @@ install_prepare() {
     ui_password I_TOKEN "Registration token" 1 "input hidden ${S_DOT} paste and press Enter" \
       || { warn "Install cancelled"; return 1; }
   fi
+  # e.g. an Esc byte: must not get to the installer, least of all after a
+  # reinstall has removed the agent
+  if ! _token_ok "$I_TOKEN"; then
+    I_TOKEN=''
+    error "The registration token holds characters that cannot be part of it (control or non-ASCII characters)"
+    ui_line "Nothing was changed. Copy it again from the portal: XXXX-XXXX-XXXX."
+    log_msg "ERROR: bad characters in the token"
+    return 1
+  fi
   log_msg "Token: $([[ -n $I_TOKEN ]] && echo 'provided (hidden)' || echo 'none - keep existing registration')"
 
   # components (P2, v2.6.0) — from the .bin itself; manual mode: wizard does it
@@ -1711,7 +1990,11 @@ install_prepare() {
   if [[ $MODE == manual ]]; then
     ui_line "${DIM}skipped — the Acronis wizard shows its own component checklist${RESET}"
   else
-    mapfile -t comps < <(_vendor_exec --components-list 2>/dev/null | grep -viE 'trueimage|permission denied' || true)
+    # to a file, not through a pipe: a signal must find the program (BG_PID)
+    _vendor_exec --components-list > "${I_RUN%/*}/.components" 2>/dev/null & BG_PID=$!
+    wait "$BG_PID"; BG_PID=''
+    mapfile -t comps < <(grep -viE 'trueimage|permission denied' "${I_RUN%/*}/.components")
+    rm -f -- "${I_RUN%/*}/.components"
   fi
   if [[ ${#comps[@]} -gt 0 ]]; then
     if [[ $MODE == cli ]]; then
@@ -1733,6 +2016,13 @@ install_prepare() {
     log_msg "Component: ${I_COMP_ARG:-standard}"
   elif [[ $MODE != manual ]]; then
     ui_line "${DIM}components-list unavailable — standard agent install${RESET}"
+    if (( REINSTALL )); then
+      # the first real start of the new installer gave nothing: maybe it cannot run here
+      local go
+      warn "The new installer did not answer a test start. It may not run on this machine."
+      ui_confirm go "Remove the current agent and try anyway?" n
+      [[ $go == y ]] || { warn "Reinstall cancelled"; return 1; }
+    fi
   fi
 
   # P3: optional verbose debug log (cli: ACRONIS_DEBUG=1)
@@ -1740,7 +2030,7 @@ install_prepare() {
   if [[ $MODE == cli ]]; then
     [[ ${ACRONIS_DEBUG:-0} == 1 ]] && { I_DBG_ARG="-d"; info "Installer debug log: on"; }
   else
-    ui_confirm dbg "Enable installer verbose debug log?" n
+    ui_confirm dbg "Enable installer verbose debug log?" n || { warn "Install cancelled"; return 1; }
     [[ $dbg == y ]] && I_DBG_ARG="-d"
   fi
   log_msg "Debug: ${I_DBG_ARG:-off}"
@@ -1802,11 +2092,13 @@ install_run() {
   if [[ $MODE == manual ]]; then
     # 2.9.2: the installer's TUI wizard needs a REAL terminal (no pipe)
     info "Starting the Acronis setup wizard ..."
-    ( _vendor_exec "${args[@]}" )
+    _vendor_tty "${args[@]}"
     rc=$?
   else
-    info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C."
-    _vendor_exec "${args[@]}" > >(_redact | tee -a "$I_LOG_ROOT" | ui_pipe) 2>&1 &
+    info "Installer output shown live. APT prereq phase may take 10-30 min — do not Ctrl-C: it stops the installer halfway."
+    # the log ignores the signals: it ends when the installer has ended. PIPE:
+    # with "| tee file", Ctrl-C ends that tee as well
+    _vendor_exec "${args[@]}" > >(trap '' INT TERM HUP PIPE; _redact | tee -a "$I_LOG_ROOT" | ui_pipe 2>/dev/null) 2>&1 &
     I_PID=$!
     local pid=$I_PID t0=$SECONDS last=$SECONDS el
     # poll every 1s, heartbeat line every 30s
@@ -2032,6 +2324,7 @@ reinstall_agent() {
   fi
 
   step "Remove agent (keep config)"
+  REINSTALL=2   # from here on the machine may have no agent
   run_bg "Uninstalling agent (--no-purge)" "$UNINSTALLER" -a --no-purge
   rc=$?
   audit "reinstall: uninstall --no-purge exit $rc"
@@ -2599,7 +2892,8 @@ transfer_outputs() {
   mapfile -t show < <(tar -tzf "$staging/$tarball" | head -12 | sed "s|^|${DIM}|; s|\$|${RESET}|")
   ui_note "Tarball $tarball" "${show[@]}" "${DIM}size: $sz${RESET}"
 
-  ui_password pw "Password for $user@$host" 0 "leave empty to use SSH key authentication" || pw=""
+  ui_password pw "Password for $user@$host" 0 "leave empty to use SSH key authentication" \
+    || { rm -rf "$staging"; warn "Cancelled — nothing was sent"; pause; return 1; }
 
   # 2.9.17: no sshpass. Password auth uses OpenSSH's NATIVE SSH_ASKPASS: a
   # tiny helper prints the password from an env var that only exists in
@@ -2707,7 +3001,7 @@ run_backup_traffic_debug() {
   local name; name="backup_traffic_$(hostname)_$(date +%F).log"
   local output_file   # private while it is written, copied to the output folder at the end
   local iface rx0 tx0 rx1 tx1 rate_rx rate_tx cum_rx cum_tx line stopkey
-  local samples=0 idle=0 nconn=0 maxconn=0 portal_ips verdict conns peer proc avg_tx
+  local rc samples=0 idle=0 nconn=0 maxconn=0 portal_ips verdict conns peer proc avg_tx
   cum_rx=0; cum_tx=0
 
   iface=$(ip route get 1.1.1.1 2>/dev/null | grep -oP 'dev \K[^ ]+')
@@ -2757,9 +3051,11 @@ run_backup_traffic_debug() {
       "$(awk -v b="$cum_rx" 'BEGIN{printf "%.1f", b/1048576}')" "$(awk -v b="$cum_tx" 'BEGIN{printf "%.1f", b/1048576}')"
     echo "$line" >> "$output_file"
     ui_line "$line"
-    if read -rsn1 -t 2 stopkey 2>/dev/null; then
-      [[ ${stopkey,,} == "q" ]] && break
-    fi
+    read -rsn1 -t 2 stopkey 2>/dev/null; rc=$?
+    # > 128: no key within 2 s. Any other failure: the input has ended, and
+    # this loop would run on forever without a pause
+    (( rc > 0 && rc <= 128 )) && break
+    [[ $rc == 0 && ${stopkey,,} == q ]] && break
     nconn=$(agent_conns "$portal_ips" | grep -c .)
     (( nconn > maxconn )) && maxconn=$nconn
     # 3.1.3: "idle" = upload (TX) below 5 KB/s — the whole NIC is never
@@ -3049,7 +3345,8 @@ help_topic() {
      _h_txt "${GREEN}${S_OK}${RESET} \"Install completed — agent vX is running\"" \
             "Log and installer: ~/acronis-installer/"
      _h_sec "Tips"
-     _h_tip "Do not press Ctrl-C while the installer runs." \
+     _h_tip "Do not press Ctrl-C while the installer runs: it stops it halfway." \
+            "Over SSH, start the tool in tmux or screen. A lost session stops it too." \
             "Skip the download: sudo cp the .bin to ~/acronis-installer/ first." \
             "  (a file that belongs to you: type yes to confirm)"
      ;;
@@ -3240,7 +3537,7 @@ help_topic() {
             "$(printf '%-16s' 'Enter')            select" \
             "$(printf '%-16s' 'letter')           jump straight to that item" \
             "$(printf '%-16s' 'y / n')            answer a Yes/No question" \
-            "$(printf '%-16s' 'Esc')              cancel / go back"
+            "$(printf '%-16s' 'Esc')              cancel / go back (also q, except while typing text)"
      _h_sec "Settings (put them before the command)"
      _h_txt "$(printf '%-18s' 'ACRONIS_ASCII=1') plain ASCII symbols (old fonts, PuTTY boxes)" \
             "$(printf '%-18s' 'NO_COLOR=1') no colours" \
@@ -3480,10 +3777,11 @@ manual_install() {
       return 1
     fi
     [[ -x $I_RUN ]] || { error "Cannot run programs from /var/lib (mounted noexec?)"; return 1; }
+    _installer_ok "$I_RUN" || { _bin_refused "$BIN_HINT"; drop_run_copy; return 1; }
     audit "manual mode: direct .bin $BIN_HINT"
     I_SECRET=${ACRONIS_TOKEN:-}; unset ACRONIS_TOKEN
     _vlog_mark
-    ( _vendor_exec ); rc=$?
+    _vendor_tty; rc=$?
     _save_run_files
     drop_run_copy
     return "$rc"
@@ -3498,7 +3796,7 @@ manual_install() {
 #   ACRONIS_MODE=cli ACRONIS_TOKEN=xxx [options] sudo -E ./installer-acronis.sh
 #   ACRONIS_MODE=manual [ACRONIS_BIN=/path/to/downloaded.bin] sudo -E ./installer-acronis.sh
 # options:
-#   ACRONIS_PORTAL    1 = Datacomm preset | full download-base URL (default 1)
+#   ACRONIS_PORTAL    1 = Datacomm preset | full https:// download-base URL (default 1)
 #   ACRONIS_RAIN      reg-server override -C (only with URL portal)
 #   ACRONIS_VERSION   exact version | latest (default latest)
 #   ACRONIS_COMPONENT component id e.g. AgentForProxmox (default standard)
