@@ -1207,10 +1207,10 @@ _redact() {
       r=${r#|} r0=$r; [[ $l == *'>'* ]] && r+="|($key|$weak)$tag"
       while [[ $l =~ $r ]]; do
         x=${BASH_REMATCH[0]}; v=''
-        if [[ $x == *'>' && $x != *'=>' ]]; then
-          # not <key ...>, just a > later in the line: take what is before it
+        if [[ $x == *'>' ]]; then
+          # not <key ...>, just a > or => later in the line: take what is before it
           t=${l%%"$x"*}
-          [[ $t =~ \<[A-Za-z0-9_.:-]*$ ]] || { [[ $x =~ $r0 ]] && x=${BASH_REMATCH[0]}; }
+          [[ $x != *'=>' && $t =~ \<[A-Za-z0-9_.:-]*$ ]] || { [[ $x =~ $r0 ]] && x=${BASH_REMATCH[0]}; }
         fi
         # <key a="b" value="c">: the value is in the tag, not after it
         [[ $x == *'>' && $x != *'=>' && $x =~ ^($key|$weak)$val ]] && x=${BASH_REMATCH[0]}
