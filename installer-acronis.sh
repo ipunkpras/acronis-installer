@@ -1125,42 +1125,61 @@ _out_mkdir() {   # name mode
 }
 
 # stdin -> stdout without tokens and passwords: the value in I_SECRET, what
-# follows a token / password name or option, an Authorization header, and
-# anything shaped like a registration token. Every other byte stays as it is.
+# follows a token / password / secret / API key name or option, an Authorization
+# header, "Bearer ...", the password in user:password@host, and anything shaped
+# like a registration token. Every other byte stays as it is.
 # Bash only: as an argument of sed the token would show up in ps.
 #   key="a b"  key: 'a b'  "key":"a \"b\""  --key a  key is a  <key>a</key>
 #   <x key="a"/>  <key value="a"/>  name="key" value="a"
-# Without quotes a value ends at the next space: nothing marks its real end.
+# Without quotes a value ends at the next space: nothing marks its real end. Only
+# after "key: no abc" (a status word, then others) the rest of the line goes.
 # The patterns get very slow on long lines. So a line over 4096 bytes with one
 # of the names in it is replaced as a whole, never printed in part.
 I_SECRET=''
 _redact() {
-  local LC_ALL=C l o x v w t nl=$'\n' big i m n eof=0
+  local LC_ALL=C l o x v w t nl=$'\n' big part i m n eof=0
   local q="\\\\?[\"']" s='[[:space:]]*' S='[[:space:]]+'
-  local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
+  local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee])|[Ss][Ee][Cc][Rr][Ee][Tt]([-_. ]?([Aa][Cc][Cc][Ee][Ss][Ss][-_. ]?)?[Kk][Ee][Yy])?|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss])[-_. ]?[Kk][Ee][Yy])'
+  local weak='([Pp][Aa][Ss][Ss]|[Pp][Ww][Dd])'   # also a part of other words: bypass, compass
   local val="($q)?(${S}[A-Za-z_:.-]+=(\"[^\"]*\"|'[^']*'))*${S}[Vv][Aa][Ll][Uu][Ee]$s=$s"
   local is="$S([Ii][Ss]|[Ww][Aa][Ss])$s:?$S((now|set|changed|reset)$S(to$S)?)?"
   local auth="[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]($q)?${s}[:=]$s(($q)?([Bb]earer|BEARER|[Bb]asic|BASIC|[Nn]egotiate|NTLM|[Tt]oken|[Aa]pi[Kk]ey)$S)?"
-  local r1="--[A-Za-z-]*$key$S|$key(($q)?$s(:=|=>|=+|:)$s|$val|$is|($S([^<>]*[^/<>])?)?>)" r
+  local sep="($q)?$s(:=|=>|=+|:)$s" tag="($S([^<>]*[^/<>])?)?>"   # tag: the rest of <key a="b">
+  local r1="--[A-Za-z-]*$key$S|$key($sep|$val|$is)" r3="--[A-Za-z-]*$weak$S|$weak($sep|$val)" r r0
+  local br="[Bb][Ee][Aa][Rr][Ee][Rr]($sep|$S([Tt][Oo][Kk][Ee][Nn]$S)?)"
   # a quote only ends a value if something follows that can come after a value
   local e="],;:.!?})>/&|<[:space:]\\"
   local dq="^\"([^\"\\]|\\\\.|\"[^$e])*\"" sq="^'([^'\\]|\\\\.|'[^$e])*'"
   local bare="^([^[:space:]\"'<]|[\"'][^$e]|<[^/[:space:]])+"
   local r2='(^|[^-0-9A-Za-z])([0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4})($|[^-0-9A-Za-z])'
+  # user:password@host, also in an address (https:// or https:\/\/)
+  local cred="((^|:)\\\\?/\\\\?/[^/@:[:space:]\"<>]*|(^|[][:space:]\"'\`=(,;|{}[<>])[^][:space:]\"'\`=(,;|{}[<>/@:]+):([^[:space:]\"<>]+)@"
+  # the names in a long line, in lower case
+  local names="token|pass[wp][odh]|authorizat|secret|(api|access)[-_. ]?key|bearer[]\"'\\\\[:space:]:=]|([^ym]|[^b]y|[^o]m)pass[]\"'\\\\[:space:]:=>]|pwd[]\"'\\\\[:space:]:=>]"
+  # after "Bearer " these are no token
+  local bw=' auth authentication authorization token tokens scheme header headers credential credentials method methods type format flow grant of and or only realm error challenge received '
   # after "key: " and "key is " these are a status, not a secret
-  local st=' a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
+  local st=' is was a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
   while (( ! eof )); do
     IFS= read -r l || { eof=1 nl=''; [[ -n $l ]] || break; }
-    big=() i=-1 o=''
+    big=() part=() i=-1 o=''
     if (( ${#l} > 4096 )); then
       # A long line is cut in pieces: working on one long string is slow. The whole
       # line is read first, because old bash loses what follows a NUL byte.
       while IFS= read -r -n 4096 v || [[ -n $v ]]; do big+=("$v"); done < <(printf '%s' "$l")
-      i=0 n=0 x='' w=''
+      i=0 n=0 x='  ' w='' m=''
       for v in "${big[@]}"; do
         x+=$v; n=$(( n + ${#v} ))
-        [[ $x == *[Tt][Oo][Kk][Ee][Nn]* || $x == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $x == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && w=y
-        x=${v: -16}
+        x=${x//PWD=\//}; [[ ${x,,} =~ $names ]] && w=y
+        x=${v: -20}
+        # To find user:password@host, each piece is looked at together with the end of
+        # the one before (the / : this is not the start of a word). Of a longer
+        # password only the start and the end are kept, it is not printed from here.
+        m+=$v
+        [[ $m == *:*@* ]] && part+=("$m")
+        if [[ ${m: -1000} != *[[:space:]\"\<\>]* && $m =~ ${cred%@}$ && ${#BASH_REMATCH[0]} -gt 1000 ]]; then
+          m=${BASH_REMATCH[1]}:${BASH_REMATCH[4]:0:64}${m: -1000}
+        else m=/${m: -1000}; fi
       done
       if [[ -n $w ]]; then
         printf '[line of %d bytes removed: it may contain a token or password]%s' "$n" "$nl"; continue
@@ -1168,16 +1187,30 @@ _redact() {
       l=''
     fi
     [[ -n $I_SECRET ]] && l=${l//"$I_SECRET"/[removed]}
-    if [[ $l == *[Tt][Oo][Kk][Ee][Nn]* || $l == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]]; then
-      r=$r1; [[ $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && r+="|$auth"
+    x=${l,,} r=''
+    [[ $x == *token* || $x == *pass[wp][odh]* || $x == *secret* || $x == *a[pc][ic]*key* ]] && r="|$r1"
+    [[ $x == *pass[!wp]* || $x == *pwd* ]] && r+="|$r3"
+    [[ $x == *authorizat* ]] && r+="|$auth"
+    [[ $x == *bearer* ]] && r+="|$br"
+    if [[ -n $r ]]; then
+      r=${r#|} r0=$r; [[ $l == *'>'* ]] && r+="|($key|$weak)$tag"
       while [[ $l =~ $r ]]; do
         x=${BASH_REMATCH[0]}; v=''
+        if [[ $x == *'>' && $x != *'=>' ]]; then
+          # not <key ...>, just a > later in the line: take what is before it
+          t=${l%%"$x"*}
+          [[ $t =~ \<[A-Za-z0-9_.:-]*$ ]] || { [[ $x =~ $r0 ]] && x=${BASH_REMATCH[0]}; }
+        fi
         # <key a="b" value="c">: the value is in the tag, not after it
-        [[ $x == *'>' && $x != *'=>' && $x =~ ^$key$val ]] && x=${BASH_REMATCH[0]}
-        t=${l%%"$x"*}; l=${l#*"$x"}; o+=$t$x
+        [[ $x == *'>' && $x != *'=>' && $x =~ ^($key|$weak)$val ]] && x=${BASH_REMATCH[0]}
+        t=${l%%"$x"*}; l=${l:${#t}+${#x}}; o+=$t$x
         w=${l%%[[:space:]]*}
         while [[ $w == *[].,\;:\!?\)] ]]; do w=${w%?}; done
-        if [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
+        n="      $t"; n=${n: -6}$x; n=${n,,}
+        if [[ $n =~ (by|com|tres|sur|over|under)pass([^a-z]|$) ]]; then :
+        elif [[ $x == PWD[!A-Za-z]* && $l =~ ^$q?/ && ( $t != *[A-Za-z0-9_] || $t == *OLD ) ]]; then :   # a folder
+        elif [[ ${x,,} == bearer*[[:space:]] && ( $bw == *" ${w,,} "* || $w =~ ^(realm|scope|error|error_description|error_uri)= ) ]]; then :
+        elif [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
           t=${t##*<}
           if [[ "$o" == *'<'* && $t != *[!A-Za-z0-9_.:-]* ]]; then
             if [[ $l == '<![CDATA['* ]]; then v=${l%%']]>'*}
@@ -1191,7 +1224,19 @@ _redact() {
           v=${BASH_REMATCH[0]}; o+=${v:0:1}; v=${v:1:${#v}-2}; l=${l:1}
         elif [[ $l == [\"\']* ]]; then   # no end quote: the rest of the line
           o+=${l:0:1}; l=${l:1}; v=$l
-        elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then :
+        elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then
+          # "password: not set" is a status, "password: no abc" a value with spaces.
+          # The status ends with the line, at a comma or full stop, or at a new name=
+          if [[ -n ${w//\*/} && $x == *[:=]* && $x != *[\"\']* && ${x,,} != authorizat*:*([[:space:]]) ]]; then
+            m=$l
+            while m=${m#"${m%%[![:space:]]*}"}; [[ -n $m ]]; do
+              w=${m%%[[:space:]]*}; m=${m#"$w"}
+              [[ $w =~ ^[A-Za-z0-9_.-]+= ]] && break
+              t=${w#\(}; while [[ $t == *[].,\;:\!?\)\}] ]]; do t=${t%?}; done
+              [[ -z $t || $st == *" ${t,,} "* ]] || { v=${l%$'\r'}; break; }
+              [[ $w == "$t" ]] || break
+            done
+          fi
         elif [[ $l =~ ^[,\;]([[:space:]]|$) ]]; then :   # token=, next
         elif [[ $x == *[\"\']*: && $w =~ ^(null|true|false)([],}]|$) ]]; then :
         elif [[ $x == *: && $l =~ ^:[A-Za-z0-9_~:]+\( ]]; then :   # Token::parse()
@@ -1205,6 +1250,28 @@ _redact() {
         [[ -n $v ]] && { o+='[removed]'; l=${l#"$v"}; }
       done
       l=$o$l
+    fi
+    (( i < 0 )) && part=("$l")
+    for x in "${part[@]}"; do
+      [[ $x == *:*@* ]] || continue
+      o=''
+      while [[ $x =~ $cred ]]; do
+        t=${BASH_REMATCH[1]} v=${BASH_REMATCH[4]} w=${BASH_REMATCH[0]}
+        m=${x%%"$w"*}; o+=$m$t:; x=${x:${#m}+${#w}}   # not ${x#*"$w"}: slow for a long $w
+        # not a password: a port, a path, a mail address, a checksum
+        if [[ $v =~ ^[0-9]{1,5}[],/?#\'\;\&\|\)}] ]]; then w=${BASH_REMATCH[0]}; o+=$w x=${v#"$w"}@$x
+        elif [[ $t != */* && $v == [/\\]* ]]; then x=$v@$x
+        elif [[ $t != */* && ( ${t,,} =~ (mailto|sips?)$ || $x =~ ^sha(256|512): ) ]]; then o+=$v@
+        else o+='[removed]@'; (( i < 0 )) || break 2
+        fi
+      done
+      l=$o$x o=''
+    done
+    if (( i >= 0 )); then
+      if [[ $o == *'[removed]@' ]]; then
+        printf '[line of %d bytes removed: it may contain a token or password]%s' "$n" "$nl"; continue
+      fi
+      l='' o=''
     fi
     while :; do
       if (( i >= 0 )); then
