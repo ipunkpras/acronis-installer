@@ -430,7 +430,8 @@ _ui_sym() {
 #   key  = optional one-letter shortcut (selects immediately)
 #   sets OUTVAR to the chosen index; returns 1 on Esc, Ctrl-D, or q if no item has that
 #   shortcut (cancelled), 2 when the
-#   input has ended: a menu that is shown again must then stop, not loop
+#   input has ended: a menu that is shown again must then stop, not loop. The same
+#   after ten wrong answers from a pipe: "yes |" would send them forever
 #
 # Keys are read with -d '': Enter is then $'\n', and an empty key is a NUL. That is
 # what a Ctrl-D becomes that was typed just before a prompt reads its first key
@@ -467,7 +468,7 @@ _ui_collapse() {  # lines msg value state(done|cancel)
 ui_select() {
   local _var=$1 _msg=$2 _cur=${3:-0}; shift 3
   local -a _opts=("$@")
-  local _n=${#_opts[@]} _i _k _l _h _key _rest _hit _num
+  local _n=${#_opts[@]} _i _k _l _h _key _rest _hit _num _bad=0
   (( _n == 0 )) && return 1
   (( _cur < 0 || _cur >= _n )) && _cur=0
   ui_bar
@@ -485,6 +486,7 @@ ui_select() {
         [[ $_num == [qQ] ]] && { ui_line "cancelled"; return 1; }
       fi
       [[ $_num =~ ^[0-9]+$ ]] && (( _num >= 1 && _num <= _n )) && break
+      [[ -t 0 ]] || (( ++_bad < 10 )) || { _need_keys; return 2; }
     done
     printf -v "$_var" '%s' "$((_num-1))"
     return 0
@@ -656,14 +658,29 @@ ui_text() {
 ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 
 # ---- confirm -------------------------------------------------------------
+# A Yes must be typed by somebody: not from a pipe ("yes |"), a file or cron.
+# Depends on stdin only, the output may be piped (| tee). cli mode never asks.
+NO_KEYS=0   # 1 = refused: the main menu stops, more input would come forever
+_need_keys() {
+  [[ -t 0 ]] && return 0
+  (( NO_KEYS )) && return 1   # said once
+  NO_KEYS=1
+  error "Refused: this needs a terminal. A Yes from a pipe, a file or cron does not count"
+  ui_line "Start the tool in a terminal: sudo bash ./installer-acronis.sh"
+  ui_line "To install without questions use ACRONIS_MODE=cli (with sudo: sudo -E), see the README."
+  audit "refused: no terminal to answer in"
+  return 1
+}
+
 # ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
 #   y / n keys answer at once, arrows/tab toggle, enter accepts
 #   Esc, q, Ctrl-D and end of input = n and return 1, never the default. Where n means
-#   "go on", the caller must stop on 1.
+#   "go on", the caller must stop on 1. Without a keyboard always n.
 ui_confirm() {
   local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a _rc=0
   [[ $_def == y ]] && _cur=0 || _cur=1
   ui_bar
+  _need_keys || { printf -v "$_var" n; return 1; }
   if (( ! UI_TTY )); then
     _ui_plain _a 0 "$_msg [$([[ $_def == y ]] && echo Y/n || echo y/N)]: " || [[ -n $_a ]] || { _a=n _rc=1; echo; }
     [[ $_a == [qQ] ]] && _a=n _rc=1
@@ -707,12 +724,11 @@ ui_confirm() {
 
 # ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
 #   For a question whose Yes runs a file as root: one key is not enough, it can
-#   come late from a key that was held down before, with "| tee log" too. Only
-#   when the answers are piped in there is no such key, and y or yes counts, as in
-#   ui_confirm.
+#   come late from a key that was held down before, with "| tee log" too. An
+#   answer that is piped in never counts, as in ui_confirm.
 ui_confirm_typed() {
   local _out=$1 _q=$2 _a='' _how="type yes and press Enter to run it, anything else means No"
-  if [[ ! -t 0 ]]; then ui_confirm "$_out" "$_q" n; return 0; fi
+  _need_keys || { printf -v "$_out" n; return 0; }
   (( UI_TTY )) || { _q+=" ($_how)" _how=''; }   # the plain prompt shows no hint
   ui_text _a "$_q" "" 0 "$_how" || _a=''
   _a=${_a//[[:space:]]/}
@@ -1556,6 +1572,7 @@ show_main_menu() {
 
   ui_select sel "What do you want to do?" "$LAST_MENU" "${MENU_ITEMS[@]}"; rc=$?
   if (( rc == 2 )); then
+    (( NO_KEYS )) && exit 1   # already said why
     audit "MENU: end of input"
     error "The input has ended, so the menu cannot go on"
     ui_line "The menu needs a terminal. Without one, use ACRONIS_MODE=cli (with sudo: sudo -E)."
@@ -2314,7 +2331,10 @@ install_run() {
 
 install_agent() {
   local rc
-  if install_prepare; then
+  # before the download, not at the first question
+  if [[ $MODE != cli ]] && ! _need_keys; then
+    rc=1
+  elif install_prepare; then
     install_run; rc=$?
   else
     drop_run_copy
@@ -2341,6 +2361,7 @@ uninstall_agent() {
     return 1
   fi
 
+  _need_keys || return 1
   warn "This removes the Acronis agent INCLUDING its config, logs and registration."
   ui_line "${DIM}Want to keep them and install again? Use Reinstall agent (e) instead.${RESET}"
   svc_table \
@@ -2404,6 +2425,7 @@ reinstall_agent() {
     return 1
   fi
 
+  _need_keys || return 1
   info "Reinstall = remove the agent but KEEP config, logs & registration, then install again."
   ui_line "${DIM}The machine stays registered — a new registration token is optional.${RESET}"
   svc_table \
@@ -2500,6 +2522,7 @@ reregister_agent() {
     pause; return 1
   fi
 
+  _need_keys || return 1
   info "Re-register = remove this machine's registration, then register it again"
   ui_line "${DIM}with a new token. The agent is NOT reinstalled; backups made so far stay${RESET}"
   ui_line "${DIM}in the cloud storage.${RESET}"
@@ -3956,4 +3979,5 @@ fi
 ##############  MAIN LOOP  ####################
 while true; do
   show_main_menu
+  (( NO_KEYS )) && exit 1
 done
