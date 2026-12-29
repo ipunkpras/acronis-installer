@@ -26,7 +26,10 @@ for _v in $(compgen -A shopt inherit_errexit) ${BASHOPTS//:/ }; do
     *) shopt -u "$_v" 2>/dev/null;;
   esac
 done
-umask 022   # not the one of the user: with 0 everyone could change the logs
+# With the umask 0 of a user everyone could change the logs. For group and others
+# this only takes rights away: a stricter one (027, 077) stays, also for the
+# Acronis installer. The owner, root, keeps all rights: the tool needs them.
+umask u=rwx,go-w
 # The only PATH of this tool and of all it starts; exported below.
 SYS_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 PATH=$SYS_PATH
@@ -425,9 +428,14 @@ _ui_sym() {
 # ---- select ------------------------------------------------------------
 # ui_select OUTVAR "message" DEFAULT_INDEX "key|label|hint" ...
 #   key  = optional one-letter shortcut (selects immediately)
-#   sets OUTVAR to the chosen index; returns 1 on Esc, or q if no item has that
+#   sets OUTVAR to the chosen index; returns 1 on Esc, Ctrl-D, or q if no item has that
 #   shortcut (cancelled), 2 when the
 #   input has ended: a menu that is shown again must then stop, not loop
+#
+# Keys are read with -d '': Enter is then $'\n', and an empty key is a NUL. That is
+# what a Ctrl-D becomes that was typed just before a prompt reads its first key
+# (the terminal is still in line mode then). Without it, bash 4.2 (CentOS 7) takes
+# the NUL for Enter, that is for a Yes. Ctrl-D always cancels, like Esc.
 _ui_opt() {   # idx cur key label hint cols labelwidth
   local _i=$1 _c=$2 _k=$3 _l=$4 _h=$5 _cols=$6 _lw=${7:-0} _room
   _room=$(( _cols - 8 - (${#_k} ? 2 : 0) ))
@@ -504,7 +512,7 @@ ui_select() {
     _foot="up/down move ${S_DOT} enter select ${S_DOT} esc cancel"
     (( _n > _vis )) && _foot="$((_cur+1))/$_n ${S_DOT} $_foot"
     printf '\r\033[K%s%s%s  %s%s%s\n' "$CYAN" "$S_END" "$RESET" "$DIM" "$_foot" "$RESET"
-    IFS= read -rsn1 _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 2; }
+    IFS= read -rsn1 -d '' _key || { _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 2; }
     case $_key in
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
@@ -517,7 +525,8 @@ ui_select() {
           '[6') read -rsn1 -t 0.05 _ || true; (( _cur = _cur + _vis > _n - 1 ? _n - 1 : _cur + _vis ));;
           '') _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
         esac;;
-      ''|' ') break;;
+      $'\n'|' ') break;;
+      ''|$'\x04') _ui_collapse "$_lines" "$_msg" "" cancel; ui_cursor_show; return 1;;
       *)
         _hit=-1
         for _i in "${!_opts[@]}"; do
@@ -549,9 +558,9 @@ _ui_read() {
   TTY_SAVE=$(stty -g 2>/dev/null)
   stty -icanon -echo min 1 time 0 2>/dev/null   # also between two keys: a pasted token must not show up
   while :; do
-    IFS= read -rsn1 _k || { _rc=2; break; }
+    IFS= read -rsn1 -d '' _k || { _rc=2; break; }
     case $_k in
-      ''|$'\r') break;;
+      $'\n'|$'\r') break;;
       $'\e')
         _k=''; IFS= read -rsn1 -t 0.05 _k || true
         [[ $_k == '[' || $_k == O ]] || { _rc=1; break; }
@@ -568,7 +577,7 @@ _ui_read() {
         if [[ $_k == $'\x15' ]]; then _s=''
         else _s=${_s%"${_s##*[![:space:]]}"}; _s=${_s%"${_s##*[[:space:]]}"}; fi
         (( _hide )) || while (( _i-- > ${#_s} )); do printf '\b \b'; done;;
-      $'\x04') [[ -n $_s ]] || { _rc=2; break; };;
+      ''|$'\x04') [[ -n $_s ]] || { _rc=2; break; };;
       [[:cntrl:]]) ;;
       *) _s+=$_k; (( _hide )) || printf '%s' "$_k";;
     esac
@@ -649,7 +658,7 @@ ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 # ---- confirm -------------------------------------------------------------
 # ui_confirm OUTVAR "question" [default y|n]  → OUTVAR = y | n
 #   y / n keys answer at once, arrows/tab toggle, enter accepts
-#   Esc, q and end of input = n and return 1, never the default. Where n means
+#   Esc, q, Ctrl-D and end of input = n and return 1, never the default. Where n means
 #   "go on", the caller must stop on 1.
 ui_confirm() {
   local _var=$1 _msg=$2 _def=${3:-n} _cur _key _rest _a _rc=0
@@ -674,12 +683,12 @@ ui_confirm() {
       _y="$DIM$S_OFF Yes$RESET"; _n="$GREEN$S_ON$RESET No"
     fi
     printf '\r\033[K%s%s%s  %s %s/ %s\n' "$CYAN" "$S_BAR" "$RESET" "$_y" "$DIM" "$RESET$_n"
-    IFS= read -rsn1 _key || { _cur=1 _rc=1; break; }
+    IFS= read -rsn1 -d '' _key || { _cur=1 _rc=1; break; }
     case $_key in
       y|Y) _cur=0; break;;
       n|N) _cur=1; break;;
-      q|Q) _cur=1 _rc=1; break;;
-      ''|' ') break;;
+      q|Q|''|$'\x04') _cur=1 _rc=1; break;;
+      $'\n'|' ') break;;
       $'\t'|h|l) _cur=$(( 1 - _cur ));;
       $'\e')
         _rest=''; IFS= read -rsn2 -t 0.05 _rest || true
@@ -698,12 +707,14 @@ ui_confirm() {
 
 # ui_confirm_typed OUTVAR "question"  → y only for a typed "yes" + Enter, else n
 #   For a question whose Yes runs a file as root: one key is not enough, it can
-#   come late from a key that was held down before. Without a terminal there is
-#   no such key, and y or yes counts, as in ui_confirm.
+#   come late from a key that was held down before, with "| tee log" too. Only
+#   when the answers are piped in there is no such key, and y or yes counts, as in
+#   ui_confirm.
 ui_confirm_typed() {
-  local _out=$1 _q=$2 _a=''
-  if (( ! UI_TTY )); then ui_confirm "$_out" "$_q" n; return 0; fi
-  ui_text _a "$_q" "" 0 "type yes and press Enter to run it, anything else means No" || _a=''
+  local _out=$1 _q=$2 _a='' _how="type yes and press Enter to run it, anything else means No"
+  if [[ ! -t 0 ]]; then ui_confirm "$_out" "$_q" n; return 0; fi
+  (( UI_TTY )) || { _q+=" ($_how)" _how=''; }   # the plain prompt shows no hint
+  ui_text _a "$_q" "" 0 "$_how" || _a=''
   _a=${_a//[[:space:]]/}
   [[ ${_a,,} == yes ]] && printf -v "$_out" y || printf -v "$_out" n
 }
@@ -1054,15 +1065,15 @@ _enter() {   # dir
 # planted link, FIFO or hard link must never be followed or written to: the
 # copy is made under a new name and then renamed over the target. If the user
 # can write there, it is done with their rights, otherwise by root for them.
+# The mode is 666 minus the umask, normally 644 (chmod =rw does that).
 # "root" = the copy stays root's (installers, see _trusted_copy).
 _publish() {   # source name [dir] [root]
   local src=$1 name=$2 dir=${3:-$OUT_DIR} own=${4:-user} u=${SUDO_USER:-${USER:-root}}
   (
     _enter "$dir" || exit 1
-    umask 022
     if [[ $own == user && $(_trust_uid) != 0 ]] && runuser -u "$u" -- test -w .; then
-      exec runuser -u "$u" -- sh -c 'umask 022; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
-        cat > "$t" && chmod 644 "$t" && mv -fT -- "$t" "$1" && exit 0; rm -f -- "$t"; exit 1' _ "./$name" < "$src"
+      exec runuser -u "$u" -- sh -c 'umask "$2"; t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
+        cat > "$t" && chmod =rw "$t" && mv -fT -- "$t" "$1" && exit 0; rm -f -- "$t"; exit 1' _ "./$name" "$(umask)" < "$src"
     fi
     # root may only chown where nobody else can touch the entries
     [[ $own == root ]] || (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
@@ -1089,15 +1100,15 @@ _append() {   # name
     _enter "$OUT_DIR" || exit 1
     if [[ $(_trust_uid) != 0 ]]; then
       timeout -k 2 20 runuser -u "$u" -- sh -c '[ -w . ] || exit 3
-        umask 022
+        umask "$2"
         if [ -h "$1" ] || [ ! -f "$1" ] || [ ! -w "$1" ]; then
           t=$(mktemp ./.acronis-part.XXXXXX) || exit 1
           if [ ! -h "$1" ] && [ -f "$1" ]; then
             cat -- "$1" > "$t" || mv -fT -- "$1" "$1.old"
           fi
-          chmod 644 "$t" && mv -fT -- "$t" "$1" || { rm -f -- "$t"; exit 1; }
+          chmod =rw "$t" && mv -fT -- "$t" "$1" || { rm -f -- "$t"; exit 1; }
         fi
-        exec cat >> "$1"' _ "./$1"
+        exec cat >> "$1"' _ "./$1" "$(umask)"
       rc=$?
       (( rc == 3 )) || exit "$rc"
     fi
@@ -1105,7 +1116,7 @@ _append() {   # name
     (( o == 0 && (8#$m & 8#022) == 0 )) || exit 1
     [[ ! -L ./$1 ]] || exit 1
     [[ ! -e ./$1 || "$(LC_ALL=C stat -c '%F %h' -- "./$1")" =~ ^regular\ (empty\ )?file\ 1$ ]] || exit 1
-    umask 022; cat >> "./$1"
+    cat >> "./$1"
   ) >/dev/null 2>&1
 }
 
@@ -1125,42 +1136,64 @@ _out_mkdir() {   # name mode
 }
 
 # stdin -> stdout without tokens and passwords: the value in I_SECRET, what
-# follows a token / password name or option, an Authorization header, and
-# anything shaped like a registration token. Every other byte stays as it is.
+# follows a token / password / secret / API key name or option, an Authorization
+# header, "Bearer ...", the password in user:password@host, and anything shaped
+# like a registration token. Every other byte stays as it is.
 # Bash only: as an argument of sed the token would show up in ps.
 #   key="a b"  key: 'a b'  "key":"a \"b\""  --key a  key is a  <key>a</key>
 #   <x key="a"/>  <key value="a"/>  name="key" value="a"
-# Without quotes a value ends at the next space: nothing marks its real end.
+# Without quotes a value ends at the next space: nothing marks its real end. Only
+# after "key: no abc" (a status word, then others) the rest of the line goes.
 # The patterns get very slow on long lines. So a line over 4096 bytes with one
 # of the names in it is replaced as a whole, never printed in part.
 I_SECRET=''
 _redact() {
-  local LC_ALL=C l o x v w t nl=$'\n' big i m n eof=0
+  local LC_ALL=C l o x v w t nl=$'\n' big part i m n eof=0
   local q="\\\\?[\"']" s='[[:space:]]*' S='[[:space:]]+'
-  local key='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
+  local old='([Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss]([Ww][Oo][Rr][Dd]|[Ww][Dd]|[Pp][Hh][Rr][Aa][Ss][Ee]))'
+  local key="($old|"'[Ss][Ee][Cc][Rr][Ee][Tt]([-_. ]?([Aa][Cc][Cc][Ee][Ss][Ss][-_. ]?)?[Kk][Ee][Yy])?|([Aa][Pp][Ii]|[Aa][Cc][Cc][Ee][Ss][Ss])[-_. ]?[Kk][Ee][Yy])'
+  local weak='([Pp][Aa][Ss][Ss]|[Pp][Ww][Dd])'   # also a part of other words: bypass, compass
   local val="($q)?(${S}[A-Za-z_:.-]+=(\"[^\"]*\"|'[^']*'))*${S}[Vv][Aa][Ll][Uu][Ee]$s=$s"
   local is="$S([Ii][Ss]|[Ww][Aa][Ss])$s:?$S((now|set|changed|reset)$S(to$S)?)?"
   local auth="[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]($q)?${s}[:=]$s(($q)?([Bb]earer|BEARER|[Bb]asic|BASIC|[Nn]egotiate|NTLM|[Tt]oken|[Aa]pi[Kk]ey)$S)?"
-  local r1="--[A-Za-z-]*$key$S|$key(($q)?$s(:=|=>|=+|:)$s|$val|$is|($S([^<>]*[^/<>])?)?>)" r
+  local sep="($q)?$s(:=|=>|=+|:)$s" tag="($S([^<>]*[^/<>])?)?>"   # tag: the rest of <key a="b">
+  local r1="--[A-Za-z-]*$key$S|$key($sep|$val|$is)" r3="--[A-Za-z-]*$weak$S|$weak($sep|$val)" r r0 all
+  # a secret in an attribute: <key password="b">
+  local at="($key|$weak)$s(:=|=>|=+|:)$s(\"[^\"]*(\"|\$)|'[^']*('|\$)|[^[:space:]\"'>]+)"
+  local br="[Bb][Ee][Aa][Rr][Ee][Rr]($sep|$S([Tt][Oo][Kk][Ee][Nn]$S)?)"
   # a quote only ends a value if something follows that can come after a value
   local e="],;:.!?})>/&|<[:space:]\\"
   local dq="^\"([^\"\\]|\\\\.|\"[^$e])*\"" sq="^'([^'\\]|\\\\.|'[^$e])*'"
   local bare="^([^[:space:]\"'<]|[\"'][^$e]|<[^/[:space:]])+"
   local r2='(^|[^-0-9A-Za-z])([0-9A-Za-z]{4}-[0-9A-Za-z]{4}-[0-9A-Za-z]{4})($|[^-0-9A-Za-z])'
+  # user:password@host, also in an address (https:// or https:\/\/)
+  local cred="((^|:)\\\\?/\\\\?/[^/@:[:space:]\"<>]*|(^|[][:space:]\"'\`=(,;|{}[<>])[^][:space:]\"'\`=(,;|{}[<>/@:]+):([^[:space:]\"<>]+)@"
+  # the names in a long line, in lower case
+  local names="token|pass[wp][odh]|authorizat|secret|(api|access)[-_. ]?key|bearer[]\"'\\\\[:space:]:=]|([^ym]|[^b]y|[^o]m)pass[]\"'\\\\[:space:]:=>]|pwd[]\"'\\\\[:space:]:=>]"
+  # after "Bearer " these are no token
+  local bw=' auth authentication authorization token tokens scheme header headers credential credentials method methods type format flow grant of and or only realm error challenge received '
   # after "key: " and "key is " these are a status, not a secret
-  local st=' a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
+  local st=' is was a an the not no none null nil true false yes ok n/a required optional missing empty invalid valid incorrect correct wrong expired accepted rejected denied refused failed failure success successful successfully unknown unset undefined set used unused being now too already only also in on by for from to at with stored saved hidden encrypted masked redacted removed provided given received generated created updated changed checked verified needed mandatory available unavailable found ready done skipped disabled enabled supported unsupported deprecated revoked about still '
   while (( ! eof )); do
     IFS= read -r l || { eof=1 nl=''; [[ -n $l ]] || break; }
-    big=() i=-1 o=''
+    big=() part=() i=-1 o=''
     if (( ${#l} > 4096 )); then
       # A long line is cut in pieces: working on one long string is slow. The whole
       # line is read first, because old bash loses what follows a NUL byte.
       while IFS= read -r -n 4096 v || [[ -n $v ]]; do big+=("$v"); done < <(printf '%s' "$l")
-      i=0 n=0 x='' w=''
+      i=0 n=0 x='  ' w='' m=''
       for v in "${big[@]}"; do
         x+=$v; n=$(( n + ${#v} ))
-        [[ $x == *[Tt][Oo][Kk][Ee][Nn]* || $x == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $x == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && w=y
-        x=${v: -16}
+        x=${x//PWD=\//}; [[ ${x,,} =~ $names ]] && w=y
+        x=${v: -20}
+        # To find user:password@host, each piece is looked at together with the end of
+        # the one before (the / : this is not the start of a word). Of a longer
+        # password only the start and the end are kept, it is not printed from here.
+        m+=$v
+        [[ $m == *:*@* ]] && part+=("$m")
+        if [[ ${m: -1000} != *[[:space:]\"\<\>]* && $m =~ ${cred%@}$ && ${#BASH_REMATCH[0]} -gt 1000 ]]; then
+          m=${BASH_REMATCH[1]}:${BASH_REMATCH[4]:0:64}${m: -1000}
+        else m=/${m: -1000}; fi
       done
       if [[ -n $w ]]; then
         printf '[line of %d bytes removed: it may contain a token or password]%s' "$n" "$nl"; continue
@@ -1168,22 +1201,53 @@ _redact() {
       l=''
     fi
     [[ -n $I_SECRET ]] && l=${l//"$I_SECRET"/[removed]}
-    if [[ $l == *[Tt][Oo][Kk][Ee][Nn]* || $l == *[Pp][Aa][Ss][Ss][WwPp][OoDdHh]* || $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]]; then
-      r=$r1; [[ $l == *[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt]* ]] && r+="|$auth"
-      while [[ $l =~ $r ]]; do
+    x=${l,,} r=''
+    [[ $x == *token* || $x == *pass[wp][odh]* || $x == *secret* || $x == *a[pc][ic]*key* ]] && r="|$r1"
+    [[ $x == *pass[!wp]* || $x == *pwd* ]] && r+="|$r3"
+    [[ $x == *authorizat* ]] && r+="|$auth"
+    [[ $x == *bearer* ]] && r+="|$br"
+    if [[ -n $r ]]; then
+      r=${r#|} r0=$r; [[ $l == *'>'* ]] && r+="|($key|$weak)$tag"
+      all=$r
+      # Two rounds: first only the names in $old, then all. One round would split some
+      # lines differently, and what the names in $old hide could be shown again. The
+      # second round works on the result of the first, so it can only hide more.
+      if [[ $x == *token* || $x == *pass[wp][odh]* || $x == *authorizat* ]] \
+        && [[ $x == *'>'* || $x == *secret* || $x == *a[pc][ic]*key* || $x == *pass[!wp]* || $x == *pwd* || $x == *bearer* ]]; then
+        r="--[A-Za-z-]*$old$S|$old($sep|$val|$is|$tag)"
+        [[ $x == *authorizat* ]] && r+="|$auth"
+      fi
+      while [[ $l =~ $r ]] || { [[ $r != "$all" ]] && l=$o$l o='' r=$all && [[ $l =~ $r ]]; }; do
         x=${BASH_REMATCH[0]}; v=''
+        if [[ $x == *'>' && $r == "$all" ]]; then
+          # not <key ...>, just a > or => later in the line: take what is before it
+          t=${l%%"$x"*}
+          [[ $x != *'=>' && $t =~ \<[A-Za-z0-9_.:-]*$ ]] || { [[ $x =~ $r0 ]] && x=${BASH_REMATCH[0]}; }
+        fi
         # <key a="b" value="c">: the value is in the tag, not after it
-        [[ $x == *'>' && $x != *'=>' && $x =~ ^$key$val ]] && x=${BASH_REMATCH[0]}
-        t=${l%%"$x"*}; l=${l#*"$x"}; o+=$t$x
+        [[ $x == *'>' && $x != *'=>' && $x =~ ^($key|$weak)$val ]] && x=${BASH_REMATCH[0]}
+        t=${l%%"$x"*}; l=${l:${#t}+${#x}}; o+=$t$x
         w=${l%%[[:space:]]*}
         while [[ $w == *[].,\;:\!?\)] ]]; do w=${w%?}; done
-        if [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
+        n="      $t"; n=${n: -6}${x%%[!A-Za-z-]*}; n=${n,,}
+        if [[ $n =~ (by|com|tres|sur|over|under)pass$ ]]; then :
+        elif [[ $x == PWD[!A-Za-z]* && $l =~ ^$q?/ && ( $t != *[A-Za-z0-9_] || $t == *OLD ) ]]; then :   # a folder
+        elif [[ ${x,,} == bearer*[[:space:]] && ( $bw == *" ${w,,} "* || $w =~ ^(realm|scope|error|error_description|error_uri)= ) ]]; then :
+        elif [[ $x == *'>' && $x != *'=>' ]]; then   # <key>value</key>
           t=${t##*<}
           if [[ "$o" == *'<'* && $t != *[!A-Za-z0-9_.:-]* ]]; then
             if [[ $l == '<![CDATA['* ]]; then v=${l%%']]>'*}
             elif [[ $l == *'</'* ]]; then v=${l%%'</'*}
             elif [[ $l =~ ^[^[:space:]\<]+[[:space:]]*$ ]]; then v=$l
             fi
+            w=${x#"${x%%[[:space:]]*}"}; o=${o:0:${#o}-${#w}}   # the attributes
+            while [[ $w =~ $at ]]; do
+              x=${BASH_REMATCH[0]}; t=${w%%"$x"*}; w=${w:${#t}+${#x}}
+              m=${x%%[=:]*}; n=${x:${#m}}; m+=${n%%[!=:>[:space:]]*}; n=${x:${#m}:1}
+              [[ $n == [\"\'] ]] || n=''
+              o+=$t$m$n'[removed]'; [[ -n $n && $x == *"$n" && ${#x} -gt $(( ${#m} + 1 )) ]] && o+=$n
+            done
+            o+=$w
           fi
         elif [[ $l == '\"'* || $l == "\\'"* ]]; then   # JSON inside a string
           w=${l:0:2}; o+=$w; l=${l:2}; v=${l%%"$w"*}
@@ -1191,7 +1255,20 @@ _redact() {
           v=${BASH_REMATCH[0]}; o+=${v:0:1}; v=${v:1:${#v}-2}; l=${l:1}
         elif [[ $l == [\"\']* ]]; then   # no end quote: the rest of the line
           o+=${l:0:1}; l=${l:1}; v=$l
-        elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then :
+        elif [[ $x == *[[:space:]] && ( $st == *" ${w,,} "* || $w != *[!*]* ) ]]; then
+          # "password: not set" is a status, "password: no abc" a value with spaces.
+          # The status ends with the line, at a comma or full stop, or at a new name=
+          if [[ ${w,,} == @(is|was) && ${x,,} != bearer* ]]; then v=${l%$'\r'}
+          elif [[ -n ${w//\*/} && $x == *[:=]* && $x != *[\"\']* && ${x,,} != authorizat*:*([[:space:]]) ]]; then
+            m=$l
+            while m=${m#"${m%%[![:space:]]*}"}; [[ -n $m ]]; do
+              w=${m%%[[:space:]]*}; m=${m#"$w"}
+              [[ $w =~ ^[A-Za-z0-9_.-]+= ]] && break
+              t=${w#\(}; while [[ $t == *[].,\;:\!?\)\}] ]]; do t=${t%?}; done
+              [[ -z $t || $st == *" ${t,,} "* ]] || { v=${l%$'\r'}; break; }
+              [[ $w == "$t" ]] || break
+            done
+          fi
         elif [[ $l =~ ^[,\;]([[:space:]]|$) ]]; then :   # token=, next
         elif [[ $x == *[\"\']*: && $w =~ ^(null|true|false)([],}]|$) ]]; then :
         elif [[ $x == *: && $l =~ ^:[A-Za-z0-9_~:]+\( ]]; then :   # Token::parse()
@@ -1205,6 +1282,28 @@ _redact() {
         [[ -n $v ]] && { o+='[removed]'; l=${l#"$v"}; }
       done
       l=$o$l
+    fi
+    (( i < 0 )) && part=("$l")
+    for x in "${part[@]}"; do
+      [[ $x == *:*@* ]] || continue
+      o=''
+      while [[ $x =~ $cred ]]; do
+        t=${BASH_REMATCH[1]} v=${BASH_REMATCH[4]} w=${BASH_REMATCH[0]}
+        m=${x%%"$w"*}; o+=$m$t:; x=${x:${#m}+${#w}}   # not ${x#*"$w"}: slow for a long $w
+        # not a password: a port, a path, a mail address, a checksum
+        if [[ $v =~ ^[0-9]{1,5}[],/?#\'\;\&\|\)}] ]]; then w=${BASH_REMATCH[0]}; o+=$w x=${v#"$w"}@$x
+        elif [[ $t != */* && $v == [/\\]* ]]; then x=$v@$x
+        elif [[ $t != */* && ( ${t,,} =~ (mailto|sips?)$ || $x =~ ^sha(256|512): ) ]]; then o+=$v@
+        else o+='[removed]@'; (( i < 0 )) || break 2
+        fi
+      done
+      l=$o$x o=''
+    done
+    if (( i >= 0 )); then
+      if [[ $o == *'[removed]@' ]]; then
+        printf '[line of %d bytes removed: it may contain a token or password]%s' "$n" "$nl"; continue
+      fi
+      l='' o=''
     fi
     while :; do
       if (( i >= 0 )); then
@@ -1505,7 +1604,8 @@ _fetch() {   # curl|wget args
 }
 # Version and file lists of a portal. Never a second try without checking the
 # certificate: whoever controls the network could then forge these lists, for
-# example to offer only an old version. Returns 5 for a bad certificate.
+# example to offer only an old version. Returns 51, 60 or 77 for a bad certificate
+# (see _cert_hint).
 # Redirects are followed one by one, and only to a plain https address on the
 # same host (any port): never to http, to another host, or with a query.
 # Without curl there are none, wget cannot limit them.
@@ -1513,13 +1613,14 @@ _fetch() {   # curl|wget args
 fetch_page() {   # url file
   local url=$1 rc r code next host hop=0
   if ! command -v curl >/dev/null 2>&1; then
-    _fetch wget -qO "$2" "$url" 2>/dev/null; return
+    ( _fetch wget -qO "$2" "$url" 2>/dev/null ); rc=$?   # _fetch ends in exec
+    (( rc == 5 )) && rc=60   # wget: bad certificate
+    return "$rc"
   fi
   host=$(_url_host "$url")
   while (( hop++ < 6 )); do
     : > "$2"   # curl leaves the file alone when the answer is empty
     r=$(_fetch curl -s --retry 3 --connect-timeout 15 --max-time 300 -o "$2" -w '%{http_code} %{redirect_url}' "$url" 2>/dev/null); rc=$?
-    [[ $rc == 60 || $rc == 77 ]] && return 5
     (( rc == 0 )) || return "$rc"
     code=${r%% *} next=${r#* }
     case $code in
@@ -1559,20 +1660,29 @@ _remote_size() {   # url -> bytes, 0 = unknown
   _fetch curl -sIL --max-time 20 "$1" 2>/dev/null \
     | awk 'tolower($1) ~ /^http\// {ok = ($2 == 200)} tolower($1) ~ /^content-length:/ && ok {v=$2} END {print int(v)}' | tr -d '\r'
 }
-_cert_hint() {
+# Says why a server was refused, if it was for its certificate. Exit codes of curl:
+# 60, 77 = not trusted; 51 = for another host name (before 7.62, later that is 60 too).
+_cert_hint() {   # exit code
+  [[ $1 == 51 || $1 == 60 || $1 == 77 ]] || return 0
   error "The certificate of the server is not trusted, so nothing was downloaded"
+  if [[ $1 == 51 ]]; then
+    ui_line "It was made for another host name than the one that was asked for. Check the"
+    ui_line "address of the portal, and whether a proxy answers in its place."
+    return 0
+  fi
   ui_line "Private CA? Add it to the trust store of the system (update-ca-certificates or"
   ui_line "update-ca-trust). CURL_CA_BUNDLE, SSL_CERT_FILE and ~/.curlrc are ignored."
+  ui_line "The certificate must also be valid now and made for the host name that was asked for."
 }
 # validated download: rc + size vs Content-Length, atomic (.tmp -> move)
 # 3.0.0: Vite-style progress line  ◒  label  ████████░░░░  45%  120M / 260M  12s
 download() {
-  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0 cert='60|77'
+  local url=$1 dest=$2 label=${3:-Downloading} expected got rc pid t0 pct i=0 wget=0
   expected=$(_remote_size "$url")
   if command -v curl >/dev/null 2>&1; then
     _fetch curl -fsL --retry 3 --connect-timeout 15 -o "$dest.tmp" "$url" & pid=$!
   else
-    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!; cert=5
+    _fetch wget -q -O "$dest.tmp" "$url" & pid=$!; wget=1
   fi
   BG_PID=$pid
   t0=$SECONDS
@@ -1601,7 +1711,8 @@ download() {
     rm -f "$dest.tmp"
     printf '%s%s%s  %s %sfailed (exit %d, %s of %s)%s\n' "$RED" "$S_ERR" "$RESET" "$label" "$DIM" "$rc" \
       "$(_ui_human "$got")" "$(_ui_human "${expected:-0}")" "$RESET"
-    [[ "|$cert|" == *"|$rc|"* ]] && _cert_hint   # exit codes of curl / wget for it
+    (( wget && rc == 5 )) && rc=60   # wget: bad certificate
+    _cert_hint "$rc"
     return 1
   fi
   mv -f "$dest.tmp" "$dest"
@@ -1850,7 +1961,7 @@ install_prepare() {
     step "Version"
     local page tmpf; tmpf=$(mktemp); CLEANUP_FILES+=("$tmpf")
     run_bg "Fetching versions from $DL" fetch_page "$DL/" "$tmpf" \
-      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
+      || { _cert_hint $?; error "Cannot reach $DL"; log_msg "ERROR: cannot reach $DL"; return 1; }
     page=$(<"$tmpf")
     local -a vers=()
     mapfile -t vers < <(grep -oP 'href="\K[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}(?=/")' <<<"$page" | sort -uVr)
@@ -1881,7 +1992,7 @@ install_prepare() {
     step "Installer files"
     local BASE_URL="$DL/$DL_VERSION"
     run_bg "Scanning installers" fetch_page "$BASE_URL/" "$tmpf" \
-      || { (( $? == 5 )) && _cert_hint; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
+      || { _cert_hint $?; error "Cannot reach $BASE_URL"; log_msg "ERROR: cannot reach $BASE_URL"; return 1; }
     page=$(<"$tmpf")
     local -a installers=()
     # plain file names only: no path, no other host, nothing for the terminal
@@ -2518,14 +2629,16 @@ check_components() {
   ui_section "Feature dirs" "/usr/lib/Acronis"
   ui_line "$flist"
 
-  local snap=missing
+  local snap=missing dk=''
   ui_section "Kernel module" "snapapi"
-  if lsmod 2>/dev/null | grep -q snapapi; then
+  # Not lsmod | grep -q: grep ends at the first match, lsmod can then die of SIGPIPE,
+  # and with pipefail a loaded module looks as if it were missing.
+  if [[ $(lsmod 2>/dev/null) == *snapapi* ]]; then
     local modver
     snap=loaded
     modver=$(modinfo snapapi26 2>/dev/null | awk -F': +' '/^version:/{print $2}')
     ui_line "${GREEN}${S_ON}${RESET} loaded in kernel${modver:+ ${DIM}v$modver${RESET}}"
-  elif command -v dkms >/dev/null 2>&1 && dkms status 2>/dev/null | grep -qi snapapi; then
+  elif dk=$(dkms status 2>/dev/null); [[ ${dk,,} == *snapapi* ]]; then
     snap=built
     ui_line "${YELLOW}${S_OFF}${RESET} built via DKMS but not loaded — a reboot may be needed"
   else
@@ -2757,7 +2870,7 @@ collect_service_logs() {
   for u in aakore acronis_mms acronis_schedule; do
     systemctl is-active --quiet "$u" 2>/dev/null || findings+=("${RED}${S_CROSS}${RESET} $u is not active")
   done
-  lsmod 2>/dev/null | grep -q '^snapapi' || findings+=("${RED}${S_CROSS}${RESET} snapapi kernel module not loaded (volume backups fail)")
+  [[ $'\n'$(lsmod 2>/dev/null) == *$'\n'snapapi* ]] || findings+=("${RED}${S_CROSS}${RESET} snapapi kernel module not loaded (volume backups fail)")
   (( portal_ok )) || findings+=("${RED}${S_CROSS}${RESET} portal ${PORTAL_HOST}:443 unreachable")
   [[ -n $var_free_kb ]] && (( var_free_kb < 1048576 )) && \
     findings+=("${YELLOW}${S_WARN}${RESET} only $(_ui_human $((var_free_kb * 1024))) free on /var (logs and DB live there)")
@@ -3174,7 +3287,7 @@ _fetch_acropsh() {   # url user-agent cookiejar zip
   local code rc
   ( _fetch curl -sL --max-time 60 -A "$2" -c "$3" -o /dev/null "$1" 2>/dev/null )
   code=$(_fetch curl -sL --max-time 180 -A "$2" -b "$3" -o "$4" -w '%{http_code}' "$1&download=1" 2>/dev/null); rc=$?
-  [[ $rc == 60 || $rc == 77 ]] && return "$rc"   # certificate not trusted
+  [[ $rc == 51 || $rc == 60 || $rc == 77 ]] && return "$rc"   # certificate not trusted
   [[ $rc == 0 && $code == 200 ]]
 }
 run_acropsh() {
@@ -3194,7 +3307,7 @@ run_acropsh() {
   code=$?
   rm -f "$cookiejar"
 
-  [[ $code == 60 || $code == 77 ]] && _cert_hint
+  _cert_hint "$code"
   if [[ $code -ne 0 ]]; then
     _drop_private "$w"
     zip_file="$OUT_DIR/acropsh.zip"
@@ -3274,7 +3387,7 @@ run_acropsh() {
   ui_bar
   if [[ $rc -eq 0 && -n $moved ]]; then
     success "${BOLD}acropsh completed${RESET} — health report: $moved"
-    ui_line "${DIM}fetchable over SFTP without root (chmod 644, owned by ${SUDO_USER:-${USER:-root}})${RESET}"
+    ui_line "${DIM}fetchable over SFTP without root (owned by ${SUDO_USER:-${USER:-root}})${RESET}"
   elif [[ $rc -eq 0 ]]; then
     warn "${BOLD}acropsh completed${RESET}, but no new HTML report was created — check the output above"
   else
