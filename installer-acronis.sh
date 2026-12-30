@@ -661,13 +661,17 @@ ui_password() { ui_text "$1" "$2" "" "${3:-0}" "${4:-}" 1; }
 # A Yes must be typed by somebody: not from a pipe ("yes |"), a file or cron.
 # Depends on stdin only, the output may be piped (| tee). cli mode never asks.
 NO_KEYS=0   # 1 = refused: the main menu stops, more input would come forever
-_need_keys() {
+_need_keys() {   # [action that cli mode cannot do]
   [[ -t 0 ]] && return 0
   (( NO_KEYS )) && return 1   # said once
   NO_KEYS=1
   error "Refused: this needs a terminal. A Yes from a pipe, a file or cron does not count"
   ui_line "Start the tool in a terminal: sudo bash ./installer-acronis.sh"
-  ui_line "To install without questions use ACRONIS_MODE=cli (with sudo: sudo -E), see the README."
+  if [[ -n ${1:-} ]]; then
+    ui_line "$1 has no form without a terminal: ACRONIS_MODE=cli only installs."
+  else
+    ui_line "Only an install works without one: ACRONIS_MODE=cli (with sudo: sudo -E), see the README."
+  fi
   audit "refused: no terminal to answer in"
   return 1
 }
@@ -2361,7 +2365,7 @@ uninstall_agent() {
     return 1
   fi
 
-  _need_keys || return 1
+  _need_keys Uninstall || return 1
   warn "This removes the Acronis agent INCLUDING its config, logs and registration."
   ui_line "${DIM}Want to keep them and install again? Use Reinstall agent (e) instead.${RESET}"
   svc_table \
@@ -2425,7 +2429,7 @@ reinstall_agent() {
     return 1
   fi
 
-  _need_keys || return 1
+  _need_keys Reinstall || return 1
   info "Reinstall = remove the agent but KEEP config, logs & registration, then install again."
   ui_line "${DIM}The machine stays registered — a new registration token is optional.${RESET}"
   svc_table \
@@ -2522,7 +2526,7 @@ reregister_agent() {
     pause; return 1
   fi
 
-  _need_keys || return 1
+  _need_keys Re-register || return 1
   info "Re-register = remove this machine's registration, then register it again"
   ui_line "${DIM}with a new token. The agent is NOT reinstalled; backups made so far stay${RESET}"
   ui_line "${DIM}in the cloud storage.${RESET}"
