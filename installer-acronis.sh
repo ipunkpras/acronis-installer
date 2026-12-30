@@ -791,6 +791,7 @@ run_bg() {
 
 pause() {
   [[ $MODE == cli || $MODE == manual ]] && return 0
+  (( NO_KEYS )) && return 0   # refused: nobody is there to press one
   ui_bar
   printf '%s%s%s  %sPress any key to return to the menu%s' "$GRAY" "$S_END" "$RESET" "$DIM" "$RESET"
   read -rsn1 _ || true
