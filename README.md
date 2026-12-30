@@ -14,7 +14,7 @@ built for the Datacomm Cloud Business backup portal
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
 
-**Quick start →** `curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh && sudo bash ./installer-acronis.sh`
+**Quick start →** `cd ~ && curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh && sudo bash ./installer-acronis.sh`
 
 </div>
 
