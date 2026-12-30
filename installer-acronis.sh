@@ -3917,6 +3917,7 @@ check_and_install_unzip() {
 ##############  MANUAL INSTALL  ############
 # 2.9.1: manual mode = guided download + installer's own interactive TUI.
 manual_install() {
+  _need_keys || return 1   # also with ACRONIS_BIN: the wizard would take piped answers
   local BIN_HINT=${ACRONIS_BIN:-}
   if [[ -n $BIN_HINT && -f $BIN_HINT ]]; then
     info "Using provided .bin: $BIN_HINT (ACRONIS_BIN)"
