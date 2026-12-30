@@ -14,7 +14,7 @@ built for the Datacomm Cloud Business backup portal
 [![Platform](https://img.shields.io/badge/platform-Linux-lightgrey.svg)](#-requirements)
 [![License](https://img.shields.io/badge/portal-Datacomm%20BaaS-orange.svg)](http://cloudbackup.datacomm.co.id)
 
-**Quick start →** `sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"`
+**Quick start →** `cd ~ && curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh && sudo bash ./installer-acronis.sh`
 
 </div>
 
@@ -111,15 +111,15 @@ After a run, for troubleshooting, the tool copies the vendor log (`/var/log/true
 
 ```bash
 tmux new -s acronis          # later: tmux attach -t acronis
-sudo ./installer-acronis.sh
+sudo bash ./installer-acronis.sh
 ```
 
 Without them, use `cli` mode in a root shell (`sudo -i`) with `nohup` or `setsid`, which also outlive the session:
 
 ```bash
 export ACRONIS_MODE=cli ACRONIS_TOKEN=XXXX-XXXX-XXXX
-nohup /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
-# or: setsid /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+nohup bash /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
+# or: setsid bash /path/to/installer-acronis.sh > /root/acronis-install.out 2>&1 < /dev/null &
 ```
 
 ### Uninstall agent `(u)`
@@ -197,26 +197,34 @@ Built-in guide: pick a topic from a one-screen list (same letters as the menu). 
 
 ## 🚀 Usage
 
-### One-liner (recommended — no download, no git clone)
+### Download and run (recommended — no git clone)
+
+Download the script to a file in your home folder, look at it if you like, then start it in a terminal:
 
 ```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/refs/heads/main/installer-acronis.sh)"
-```
-
-### Download with curl (no git clone)
-
-Grab the script, keep it on the host, reuse it any time:
-
-```bash
+cd ~
 curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh
-sudo bash installer-acronis.sh
+less ./installer-acronis.sh          # optional: read it before root runs it
+sudo bash ./installer-acronis.sh
 ```
+
+Without `curl`, download it with `wget` instead:
+
+```bash
+wget -O installer-acronis.sh https://raw.githubusercontent.com/ipunkpras/acronis-installer/main/installer-acronis.sh
+```
+
+If the download shows an error, do not start the file; download it again.
+
+> The old one-liner `sudo bash -c "$(curl ...)"` no longer works: the script is larger than the 128 KB that Linux allows for one argument (*Argument list too long*). Do not pipe the download into `bash` either: the tool then has no keyboard for its questions.
 
 Pin to the current release instead of `main`:
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh
 ```
+
+With `wget`: `wget -O installer-acronis.sh` and the same address. See [Releases](../../tags) for all tags.
 
 After downloading, verify you actually run the version you expect:
 
@@ -233,16 +241,6 @@ cd acronis-installer
 sudo bash installer-acronis.sh
 ```
 
-<details>
-<summary>📎 Run a pinned version as one-liner (tag)</summary>
-
-```bash
-sudo bash -c "$(curl -fsSL https://raw.githubusercontent.com/ipunkpras/acronis-installer/v3.4.0/installer-acronis.sh)"
-```
-
-See [Releases](../../tags) for all tags.
-</details>
-
 ### Install modes
 
 The Install Agent action has three modes, selected with `ACRONIS_MODE`:
@@ -250,13 +248,13 @@ The Install Agent action has three modes, selected with `ACRONIS_MODE`:
 | Mode | What it does | When to use |
 |---|---|---|
 | `gui` (default) | Guided prompts (portal, version, token), then unattended install (`-a`) | Normal interactive use |
-| `manual` | Same guided prompts, then runs the installer's **own interactive setup wizard** (component checklist, F12 descriptions, Tab/Space) | When you want to pick components yourself in Acronis' native TUI |
-| `cli` | **Zero prompts** — all input via env vars, machine-readable exit codes | Ansible / CI / JumpServer automation |
+| `manual` | Needs a terminal. Same guided prompts, then runs the installer's **own interactive setup wizard** (component checklist, F12 descriptions, Tab/Space) | When you want to pick components yourself in Acronis' native TUI |
+| `cli` | **Zero prompts**, only installs — all input via env vars, machine-readable exit codes | Ansible / CI / JumpServer automation |
 
 #### Manual mode — Acronis' own setup wizard
 
 ```bash
-ACRONIS_MODE=manual sudo -E ./installer-acronis.sh
+ACRONIS_MODE=manual sudo -E bash ./installer-acronis.sh
 ```
 
 - Guided flow stays interactive (portal → version → architecture auto-select → download with progress bar → token)
@@ -266,7 +264,7 @@ ACRONIS_MODE=manual sudo -E ./installer-acronis.sh
 Already have the `.bin` downloaded? The guided flow offers it in the "Installer source" step, or run its wizard directly, skipping the guided flow:
 
 ```bash
-ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x86_64.bin sudo -E ./installer-acronis.sh
+ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x86_64.bin sudo -E bash ./installer-acronis.sh
 ```
 
 #### CLI mode — headless automation
@@ -275,7 +273,7 @@ ACRONIS_MODE=manual ACRONIS_BIN=~/acronis-installer/CyberProtect_AgentForLinux_x
 ACRONIS_MODE=cli ACRONIS_TOKEN=0C14-XXXX-XXXX \
   [ACRONIS_PORTAL=1] [ACRONIS_VERSION=latest] [ACRONIS_COMPONENT=] \
   [ACRONIS_DEBUG=1] [ACRONIS_KEEP_BIN=1] [ACRONIS_BIN=/path/agent.bin] \
-  sudo -E ./installer-acronis.sh
+  sudo -E bash ./installer-acronis.sh
 ```
 
 | Env var | Meaning | Default |
@@ -297,14 +295,16 @@ Behavior: missing token / unknown version / bad component → clean error messag
 - name: Install Acronis agent (unattended)
   ansible.builtin.shell: |
     ACRONIS_MODE=cli ACRONIS_TOKEN={{ token }} ACRONIS_VERSION=latest \
-      ./installer-acronis.sh
+      bash ./installer-acronis.sh
   args:
     chdir: /root/acronis-installer
   register: acronis
   failed_when: acronis.rc != 0
 ```
 
-> `sudo -E` (or `sudo -E env ACRONIS_...=...`) is required: plain `sudo` strips env vars, so the script would fall back to GUI mode. Without a terminal it then stops with exit code 1.
+> `sudo -E` (or `sudo -E env ACRONIS_...=...`) is required: plain `sudo` strips env vars, so the script would fall back to GUI mode. Without a terminal it then stops with exit code 1. Do not pipe answers into the tool (`yes | ...`): `gui` and `manual` mode refuse them, `cli` mode asks nothing.
+>
+> **`cli` mode only installs.** *Uninstall*, *Reinstall* and *Re-register* need a terminal; there is no unattended form.
 
 ---
 
@@ -327,6 +327,7 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 
 <details><summary><b>Unreleased</b> — SECURITY: untrusted files are no longer run or packed as root</summary>
 
+* **Quick start**: the one-liner `sudo bash -c "$(curl ...)"` failed with *Argument list too long*, because the script is now larger than 128 KB. This README now downloads the script to a file first, and its examples start it with `bash`, so the file does not have to be executable.
 * **Installer**: `/tmp` is no longer searched. A local installer or `ACRONIS_BIN` must pass an ownership and permission check and runs from a verified private copy in `/var/lib/acronis-installer.*`. A file that belongs to the user who ran `sudo` or plain `su` needs a Yes (default No). In `cli` mode `ACRONIS_BIN` must belong to root.
 * **Installer, whole chain in the trusted folder (P1)**: the Acronis wrapper extracts the real installer to `HOME`, which then loads its libraries from `HOME` and unpacks packages into the temp dir — all of which the invoking user can write to. A single launcher now runs every installer call (component list, manual wizard, unattended, direct `ACRONIS_BIN`) with `HOME`, `TMPDIR` and `--tmp-dir` inside the private `/var/lib` folder and a fixed system `PATH`, re-checking that the folder is root-owned `0700` right before each start. **Downloads are written straight into that folder** and run from there; `~/acronis-installer/` only gets a non-executable copy. Needs ≈ 2 × the installer size + 200 MB free in `/var/lib`, checked before the download and, on Reinstall, before the old agent is removed. The vendor log and small installer text files are copied back to `~/acronis-installer/` with any token/password redacted; the token options-file is never copied. A new workspace is created owned by the invoking user; an existing one is left untouched.
 * **Clean artifacts**: also lists private copies in `/var/lib/acronis-installer.*` left by a killed run, and shreds a leftover token options-file inside a dead session's private folder.
@@ -360,14 +361,14 @@ Format: [Semantic Versioning](https://semver.org) `MAJOR.MINOR.PATCH`
 * **File modes (L-4)**: under plain `su` with a `umask` of `0`, the logs in `/var/log` and `~/acronis-installer/` could be changed by every local user. The tool now takes write access for group and others away, also for the Acronis installer. A stricter `umask` of yours stays (N9-1): with `027` or `077`, the logs, reports and the kept installer are not readable by every local user, and the Acronis installer runs with that `umask` too. If a component of the agent then cannot read its own files, install again with `umask 022`. Logs made earlier keep their mode: `sudo chmod go-w /var/log/acronis-*.log`.
 * **Proxy variables (L-2)**: a value such as `http_proxy=pac+file:///...` or `wpad:` made root's `zypper` on Leap 16.0 load and run a proxy script that the user names. Proxy variables now only count if they are `http://`, `https://` or `socks…://` addresses, or just `host:port`. Any other value is dropped with a message, also for the Acronis installer.
 * **`TMP_DIR` (N8-2)**: this undocumented variable let your user choose a path at which root made a folder, for example `/etc/nologin`, which blocks logins. A value such as `-delete` made *Clean artifacts* delete the files in your output folder without asking. The variable is now ignored; the copy of a downloaded installer always goes to `~/acronis-installer/`.
-* **"Run this file as root?" (N8-3)**: a `y` that was held down before the question and repeated slowly (stalled SSH, busy host) could answer it. You now have to type `yes` and press Enter; anything else means No. That also holds when only the output is piped (`| tee log`), where a repeated `y` and Enter still ran the file at first (N9-2). `cli` mode never asks. If the answers themselves are piped in (`yes | ...` in `manual` mode), `y` or `yes` still counts.
-* Without a terminal, only `y` or `yes` now counts as Yes.
+* **"Run this file as root?" (N8-3)**: a `y` that was held down before the question and repeated slowly (stalled SSH, busy host) could answer it. You now have to type `yes` and press Enter; anything else means No. That also holds when only the output is piped (`| tee log`), where a repeated `y` and Enter still ran the file at first (N9-2). `cli` mode never asks.
+* **Piped answers are refused**: `yes | sudo bash installer-acronis.sh` (or answers from a file, or cron) could confirm an install, *Uninstall* or *Reinstall*, and run a file as root. If the input is not a terminal, *Install*, *Reinstall*, *Uninstall*, *Re-register* and all of `manual` mode now stop at once with a message and exit code 1, and no Yes/No question accepts a Yes, also not "Run this file as root?" and in *Clean artifacts*. That also holds for `manual` mode with an `ACRONIS_BIN` that belongs to root: the tool asks nothing there, but the Acronis wizard would get the piped answers. Ten piped answers that are not in a menu's list also stop the tool; with `yes |` it went on forever. Piping only the output (`| tee log`) still works. To install without questions, use `cli` mode; it is unchanged. *Uninstall*, *Reinstall* and *Re-register* have no unattended form, and the message says so. Programs that make a terminal of their own, such as `script` or `expect`, can still type a Yes.
 * **Download authenticity (H4)**: the version list and the file list were fetched again *without* checking the certificate if the first try failed, so someone who controls the network or the proxy could forge them. That second try is gone: a certificate that is not trusted now stops the install with a message, and nothing is downloaded. Everything the tool fetches (lists, installer, acropsh, CVT) must be `https`, also after a redirect.
   * **Redirects of the version and file lists** are followed only to an `https` address on the same host (another port is fine). A redirect to another host or to `http` is refused, and the message shows where it points to. The installer itself may be redirected to any `https` address, because the portal vouches for it. Without `curl` on the machine, no redirect is followed.
   * **Custom portals need `https://`** and a plain address, `https://host[:port]/path`. An `http://` portal is refused, because root would run what it sends. A portal with a self-signed certificate works once its CA is in the system's trust store.
   * Only plain file names from the list are used. A name with a path, another host or special characters is ignored.
   * **What this does not cover:** see *How far a download can be trusted* below.
-* **Menu without input (H5)**: started without a terminal (cron, Ansible, a pipe, a closed SSH session, or `sudo` without `-E` that lost `ACRONIS_MODE=cli`), the menu printed itself forever. When the input ends, the tool now stops with a message and exit code 1. *Backup traffic debug* stops too. A question that nobody can answer counts as No, also where Yes is the default, and an install or reinstall whose questions are not all answered is cancelled before anything is changed.
+* **Menu without input (H5)**: started without a terminal (cron, Ansible, a pipe, a closed SSH session, or `sudo` without `-E` that lost `ACRONIS_MODE=cli`), the menu printed itself forever. When the input ends, the tool now stops with a message and exit code 1. *Backup traffic debug* stops too. A question that nobody can answer counts as No, also where Yes is the default, and an install or reinstall is refused before anything is changed.
 * **Ctrl-C during an install (H6)**: Ctrl-C, `kill` or a lost SSH session ended the tool, but the Acronis installer went on unseen as root. Now the tool stops it with everything it started, waits until all of it has ended (up to 60 s, then it is killed), saves the logs, and removes the private folder with the token file. The same goes for the uninstaller, `RegisterAgent`, *Collect sysinfo* and downloads.
   * **An interrupted install is not undone.** Packages can be half installed (`dpkg --configure -a` or `rpm -Va` help to check), and an interrupted reinstall can leave the machine without an agent; the tool says so. Run it again to finish. A lost SSH session now always stops the install, cleanly; before, it could also go on unseen or be cut off by the system. Over SSH, start the tool in `tmux` or `screen`, or use `nohup` or `setsid` in `cli` mode, see *Long installs over SSH*.
   * **Lock file:** the Acronis installer does not start while `/tmp/trueimage_inst.lock` exists. If the stopped installer left it behind, the tool removes it, but only when it holds the process number of the installer that this run started and that has ended. If a later install still says that the lock file is found, check that no installer is running (`pgrep -af 'AgentFor.*Linux'` prints nothing), then remove it: `sudo rm /tmp/trueimage_inst.lock`.
